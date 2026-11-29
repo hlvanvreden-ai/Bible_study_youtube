@@ -746,12 +746,16 @@ def make_video_card(output_path, background_path=""):
         outline=accent,
         width=max(2, int(width * 0.0025)),
     )
-    draw.rounded_rectangle(
-        (margin, int(height * 0.27), margin + int(width * 0.12),
-         int(height * 0.277)),
-        radius=4,
-        fill=accent,
-    )
+    y = int((height - combined_height) / 2) - int(height * 0.015)
+
+# Place accent bar cleanly above the first line of the title
+bar_height = max(6, int(height * 0.007))
+bar_gap = int(height * 0.032)
+draw.rounded_rectangle(
+    (margin, y - bar_gap - bar_height, margin + int(width * 0.12), y - bar_gap),
+    radius=4,
+    fill=accent,
+)
 
     title_font = load_font(int(width * (0.047 if is_short else 0.050)), bold=True)
     subtitle_font = load_font(int(width * (0.035 if is_short else 0.032)))
