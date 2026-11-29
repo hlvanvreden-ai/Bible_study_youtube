@@ -65,13 +65,12 @@ print(f"Total rows in sheet: {len(records)}")
 header_map = {str(h).strip().casefold(): idx + 1 for idx, h in enumerate(raw_headers)}
 
 # Required columns to populate during preparation
+# (Music Track & Background Image are excluded so they hold Drive File IDs from rotation)
 TARGET_COLUMNS = [
     "Creative Brief",
     "Slide Breakdown",
     "Visual Theme",
     "Voice Style",
-    "Music Track",
-    "Background Image",
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -182,17 +181,13 @@ Provide production metadata for this study to prepare it for rendering. Return O
 - slide_breakdown: JSON string or HTML bulleted list breaking down 4-5 slides (Slide 1: Title, Slide 2: Context, Slide 3: Core Truth, Slide 4: Application).
 - visual_theme: Cinematic visual style description (e.g., "Warm cinematic lighting, golden hour coastal nature, peaceful textures").
 - voice_style: Narration tone and pace (e.g., "Warm, reflective, measured pacing, authoritative yet comforting baritone").
-- music_track: Background ambient style (e.g., "Soft cinematic piano with subtle ambient pad strings, meditative").
-- background_image: Visual prompt/description for background artwork (e.g., "Serene rolling hills at sunrise with soft golden rays breaking through morning mist").
 
 JSON format:
 {{
   "creative_brief": "...",
   "slide_breakdown": "...",
   "visual_theme": "...",
-  "voice_style": "...",
-  "music_track": "...",
-  "background_image": "..."
+  "voice_style": "..."
 }}
 """
     response = generate_content_with_fallback(prompt, f"Metadata '{title}'")
@@ -226,14 +221,12 @@ for idx, row in enumerate(records, start=2):  # Row 1 is header
         try:
             meta = generate_metadata_for_study(title, scripture, summary, details)
 
-            # Map generated keys to sheet columns
+            # Map generated keys to sheet columns (leaving Music Track & Background Image untouched)
             mapping = {
                 "Creative Brief": meta.get("creative_brief", ""),
                 "Slide Breakdown": meta.get("slide_breakdown", ""),
                 "Visual Theme": meta.get("visual_theme", ""),
                 "Voice Style": meta.get("voice_style", ""),
-                "Music Track": meta.get("music_track", ""),
-                "Background Image": meta.get("background_image", ""),
             }
 
             for col_name, val in mapping.items():
