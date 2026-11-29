@@ -457,7 +457,7 @@ video_format = str(value_from_row(study, "Video Format", default="Devotional")).
 is_short = video_format.casefold() == "short"
 creative_brief = str(value_from_row(study, "Creative Brief")).strip()
 visual_theme = str(value_from_row(study, "Visual Theme", default="navy_gold")).strip().lower()
-voice_choice = str(value_from_row(study, "Voice Style", default="Luke")).strip().lower()
+voice_choice = str(value_from_row(study, "Voice Style")).strip()
 music_ref = str(value_from_row(study, "Music Track")).strip()
 background_ref = str(value_from_row(study, "Background Image")).strip()
 
@@ -482,7 +482,6 @@ You are a reverent, Christ-centred Bible teacher creating a {video_format} devot
 Write a cohesive, warm spoken script based only on the Bible study supplied below.
 
 Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
-Voice & pacing direction: {voice_choice or "Warm, reflective, measured pacing, authoritative yet deeply comforting and pastoral baritone."}
 Target length: {length_guidance}
 
 Requirements:
@@ -598,62 +597,20 @@ youtube_description = str(
 card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
 
 # --- 6. SYNTHESIZE VOICEOVER ---
-VOICE_MAP = {
-    "luke": "en-ZA-LukeNeural",
-    "leah": "en-ZA-LeahNeural",
-    "christopher": "en-US-ChristopherNeural",
-    "andrew": "en-US-AndrewNeural",
-    "brian": "en-US-BrianNeural",
-    "steffan": "en-US-SteffanNeural",
-    "ryan": "en-GB-RyanNeural",
-    "aria": "en-US-AriaNeural",
-    "jenny": "en-US-JennyNeural",
-}
+selected_voice = voice_choice or "en-ZA-LukeNeural"
+print(f"Selected Voice Style -> voice='{selected_voice}'")
+
 VOICE_FALLBACKS = {
     "en-ZA-LukeNeural": "en-US-AndrewNeural",
-    "en-ZA-LeahNeural": "en-US-AriaNeural",
-    "en-US-ChristopherNeural": "en-US-AndrewNeural",
-    "en-US-AndrewNeural": "en-US-BrianNeural",
+    "en-ZA-LeahNeural": "en-US-JennyNeural",
+    "en-US-AndrewNeural": "en-ZA-LukeNeural",
     "en-US-BrianNeural": "en-US-AndrewNeural",
-    "en-US-SteffanNeural": "en-US-ChristopherNeural",
-    "en-GB-RyanNeural": "en-US-AndrewNeural",
-    "en-US-AriaNeural": "en-US-JennyNeural",
-    "en-US-JennyNeural": "en-US-AriaNeural",
+    "en-US-SteffanNeural": "en-US-AndrewNeural",
+    "en-CA-LiamNeural": "en-US-AndrewNeural",
+    "en-US-JennyNeural": "en-ZA-LeahNeural",
+    "en-US-EmmaNeural": "en-US-JennyNeural",
+    "en-CA-ClaraNeural": "en-US-JennyNeural",
 }
-
-
-def resolve_voice_and_prosody(voice_style_text):
-    """Map an exact voice key or descriptive style phrase to a neural voice, slower rate, and baritone pitch."""
-    raw = str(voice_style_text or "").strip().lower()
-    if raw in VOICE_MAP:
-        chosen = VOICE_MAP[raw]
-        pitch = "-3Hz" if chosen in ("en-US-ChristopherNeural", "en-US-AndrewNeural", "en-ZA-LukeNeural") else "-1Hz"
-        return chosen, "-8%", pitch
-
-    # Parse descriptive style prompts from Column N
-    if any(word in raw for word in ("female", "woman", "leah", "aria", "jenny")):
-        chosen = "en-ZA-LeahNeural"
-        pitch = "-1Hz"
-    elif any(word in raw for word in ("british", "uk", "ryan", "scholarly")):
-        chosen = "en-GB-RyanNeural"
-        pitch = "-2Hz"
-    elif any(word in raw for word in ("baritone", "authoritative", "deep", "resonant")):
-        # AndrewNeural delivers a warm, deeply comforting, authoritative pastoral baritone without harshness
-        chosen = "en-US-AndrewNeural" if any(w in raw for w in ("pastoral", "comforting", "warm")) else "en-US-ChristopherNeural"
-        pitch = "-3Hz"
-    elif any(word in raw for word in ("pastoral", "comforting", "gentle", "warm")):
-        chosen = "en-US-AndrewNeural"
-        pitch = "-2Hz"
-    else:
-        chosen = "en-ZA-LukeNeural"
-        pitch = "-3Hz"
-
-    rate = "-9%" if any(w in raw for w in ("measured", "slow", "reflective", "meditative")) else "-8%"
-    return chosen, rate, pitch
-
-
-selected_voice, voice_rate, voice_pitch = resolve_voice_and_prosody(voice_choice)
-print(f"Resolved Voice Style -> voice='{selected_voice}', rate='{voice_rate}', pitch='{voice_pitch}'")
 
 
 def clean_narration(raw_text):
@@ -687,14 +644,11 @@ async def synthesize_voiceover(text, output_path):
         try:
             if os.path.exists(output_path):
                 os.remove(output_path)
-            print(
-                f"Synthesizing voiceover ({voice}, rate={voice_rate}, pitch={voice_pitch}), attempt {attempt}/4..."
-            )
+            print(f"Synthesizing voiceover ({voice}, rate='-6%'), attempt {attempt}/4...")
             communicator = edge_tts.Communicate(
                 cleaned,
                 voice,
-                rate=voice_rate,
-                pitch=voice_pitch,
+                rate="-6%",
             )
             await communicator.save(output_path)
             if os.path.isfile(output_path) and os.path.getsize(output_path) > 1000:
