@@ -736,26 +736,20 @@ def make_video_card(output_path, background_path=""):
     draw = ImageDraw.Draw(canvas)
     margin = int(width * 0.10)
     max_text_width = width - 2 * margin
-
-    # Subtle frame and accent line.
     accent = heading_color
+
+    # Outer frame border
     draw.rounded_rectangle(
-        (int(width * 0.045), int(height * 0.045),
-         int(width * 0.955), int(height * 0.955)),
+        (
+            int(width * 0.045),
+            int(height * 0.045),
+            int(width * 0.955),
+            int(height * 0.955),
+        ),
         radius=max(18, int(width * 0.018)),
         outline=accent,
         width=max(2, int(width * 0.0025)),
     )
-    y = int((height - combined_height) / 2) - int(height * 0.015)
-
-# Place accent bar cleanly above the first line of the title
-bar_height = max(6, int(height * 0.007))
-bar_gap = int(height * 0.032)
-draw.rounded_rectangle(
-    (margin, y - bar_gap - bar_height, margin + int(width * 0.12), y - bar_gap),
-    radius=4,
-    fill=accent,
-)
 
     title_font = load_font(int(width * (0.047 if is_short else 0.050)), bold=True)
     subtitle_font = load_font(int(width * (0.035 if is_short else 0.032)))
@@ -772,6 +766,15 @@ draw.rounded_rectangle(
     subtitle_block_height = subtitle_line_height * len(subtitle_lines)
     combined_height = title_block_height + int(height * 0.045) + subtitle_block_height
     y = int((height - combined_height) / 2) - int(height * 0.015)
+
+    # Place accent bar cleanly above the first line of the title
+    bar_height = max(6, int(height * 0.007))
+    bar_gap = int(height * 0.032)
+    draw.rounded_rectangle(
+        (margin, y - bar_gap - bar_height, margin + int(width * 0.12), y - bar_gap),
+        radius=4,
+        fill=accent,
+    )
 
     for line in title_lines:
         draw.text((margin, y), line, font=title_font, fill=heading_color)
