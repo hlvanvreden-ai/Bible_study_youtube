@@ -268,6 +268,8 @@ def ensure_column(header_name):
     if column is not None:
         return column
     column = len(headers) + 1
+    if column > sheet.col_count:
+        sheets_call_with_retry(sheet.add_cols, column - sheet.col_count)
     sheets_call_with_retry(sheet.update_cell, 1, column, header_name)
     headers.append(header_name)
     print(f"Added missing spreadsheet header: {header_name} (column {column}).")
