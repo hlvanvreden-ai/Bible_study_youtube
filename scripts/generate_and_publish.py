@@ -312,8 +312,17 @@ def post_youtube_comment(video_id, comment_text):
         print(f"Posted thought-provoking comment on YouTube video {video_id} (comment ID: {comment_id}).")
         return "Posted"
     except Exception as exc:
-        print(f"WARNING: Could not post YouTube comment on {video_id}: {exc}")
-        return f"Failed: {str(exc)[:80]}"
+        detail = str(exc)
+        if hasattr(exc, "content") and exc.content:
+            try:
+                err_json = json.loads(exc.content.decode("utf-8"))
+                err_obj = err_json.get("error", {})
+                reasons = [e.get("reason", "") for e in err_obj.get("errors", []) if e.get("reason")]
+                detail = f"{','.join(reasons)}: {err_obj.get('message', detail)}"
+            except Exception:
+                pass
+        print(f"WARNING: Could not post YouTube comment on {video_id}: {detail}")
+        return f"Failed: {detail[:120]}"
 
 
 def value_from_row(row, *possible_names, default=""):
