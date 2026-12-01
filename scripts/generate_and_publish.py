@@ -107,6 +107,8 @@ def send_review_notification(
     study_title,
     youtube_url,
     scheduled_sast="",
+    social_post="",
+    comment_status="",
     raise_on_missing_secrets=False,
 ):
     """Send an HTML Gmail review alert with clickable video preview and direct Approve/Reject buttons."""
@@ -128,6 +130,18 @@ def send_review_notification(
 
     safe_title = html.escape(study_title)
     safe_sched = html.escape(scheduled_sast or "Next available slot")
+    safe_social = html.escape(social_post.strip()).replace("\n", "<br>") if social_post.strip() else ""
+    safe_comment_badge = (
+        f" &bull; YouTube Comment: {html.escape(comment_status)}"
+        if comment_status
+        else ""
+    )
+
+    plain_social_section = (
+        f"\n4. Suggested Social Post (YouTube Comment: {comment_status or 'Saved in Sheet'}):\n{social_post.strip()}\n"
+        if social_post.strip()
+        else ""
+    )
 
     message = EmailMessage()
     message["Subject"] = f"🎬 Review Ready: {study_title} (Row {row_idx})"
@@ -139,6 +153,7 @@ def send_review_notification(
         f"1. Watch Video on YouTube:\n{youtube_url}\n\n"
         f"2. Approve & Schedule:\n{approve_link}\n\n"
         f"3. Reject:\n{reject_link}\n"
+        f"{plain_social_section}"
     )
 
     thumb_block = (
@@ -149,6 +164,21 @@ def send_review_notification(
         f'font-weight:bold;font-size:14px;">▶ Click to Watch Video on YouTube</div></a>'
         if thumb_url
         else f'<p><a href="{youtube_url}" target="_blank" style="color:#38bdf8;font-weight:bold;">▶ Watch Video on YouTube</a></p>'
+    )
+
+    social_block = (
+        f"""
+        <div style="margin-top:22px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px;">
+          <div style="font-size:11px;color:#38bdf8;font-weight:bold;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px;">
+            ✍️ Thought-Provoking Post{safe_comment_badge}
+          </div>
+          <div style="color:#e2e8f0;font-size:13px;line-height:1.55;">
+            {safe_social}
+          </div>
+        </div>
+        """
+        if safe_social
+        else ""
     )
 
     html_body = f"""
@@ -179,6 +209,8 @@ def send_review_notification(
           </td>
         </tr>
       </table>
+
+      {social_block}
     </div>
     """
     message.add_alternative(html_body, subtype="html")
@@ -246,11 +278,40 @@ STATUS_COL = ensure_column("Video Status")
 SCHEDULE_COL = ensure_column("Scheduled Date")
 FORMAT_COL = ensure_column("Video Format")
 YOUTUBE_URL_COL = ensure_column("YouTube URL")
+SOCIAL_POST_COL = ensure_column("Social Post")
+COMMENT_STATUS_COL = ensure_column("Comment Status")
 
 records = sheet.get_all_records()
 drive_service = build("drive", "v3", credentials=sheets_creds)
 yt_creds = UserCredentials.from_authorized_user_info(YOUTUBE_TOKEN_INFO)
 youtube = build("youtube", "v3", credentials=yt_creds)
+
+
+def post_youtube_comment(video_id, comment_text):
+    """Post a top-level comment on the YouTube video and return a status label."""
+    text = str(comment_text or "").strip()
+    if not video_id or not text:
+        return "Skipped"
+    try:
+        response = youtube.commentThreads().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "videoId": video_id,
+                    "topLevelComment": {
+                        "snippet": {
+                            "textOriginal": text,
+                        }
+                    },
+                }
+            },
+        ).execute()
+        comment_id = response.get("id", "")
+        print(f"Posted thought-provoking comment on YouTube video {video_id} (comment ID: {comment_id}).")
+        return "Posted"
+    except Exception as exc:
+        print(f"WARNING: Could not post YouTube comment on {video_id}: {exc}")
+        return f"Failed: {str(exc)[:80]}"
 
 
 def value_from_row(row, *possible_names, default=""):
@@ -376,12 +437,16 @@ if DISPATCH_ACTION == "send_approval_notifications":
         study_title = str(value_from_row(row, "Title", default="Untitled Study")).strip()
         youtube_url = str(value_from_row(row, "YouTube URL")).strip()
         scheduled_sast = str(value_from_row(row, "Scheduled Date")).strip()
+        existing_social_post = str(value_from_row(row, "Social Post")).strip()
+        existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
         print(f"Sending approval notification for row {row_number}: {study_title}")
         send_review_notification(
             row_number,
             study_title,
             youtube_url,
             scheduled_sast=scheduled_sast,
+            social_post=existing_social_post,
+            comment_status=existing_comment_status,
             raise_on_missing_secrets=True,
         )
         sent_count += 1
@@ -422,13 +487,21 @@ for row_number, row in enumerate(records, start=2):
         },
     ).execute()
 
-    sheets_call_with_retry(
-        sheet.batch_update,
-        [
-            {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[scheduled_at]]},
-            {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Scheduled"]]},
-        ],
-    )
+    batch_updates = [
+        {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[scheduled_at]]},
+        {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Scheduled"]]},
+    ]
+
+    # Retry posting the YouTube comment if Stage 1 did not post it yet
+    existing_social_post = str(value_from_row(row, "Social Post")).strip()
+    existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
+    if existing_social_post and existing_comment_status.casefold() != "posted":
+        comment_result = post_youtube_comment(video_id, existing_social_post)
+        batch_updates.append(
+            {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
+        )
+
+    sheets_call_with_retry(sheet.batch_update, batch_updates)
     print(f"Row {row_number} successfully scheduled.")
     sys.exit(0)
 
@@ -470,7 +543,7 @@ local_music = download_drive_asset(
     music_ref, "drive_music", fallback_folder_name=MUSIC_FOLDER_NAME, row_index=target_row
 )
 
-# --- 5. GENERATE THE DEVOTIONAL SCRIPT WITH GEMINI ---
+# --- 5. GENERATE THE DEVOTIONAL SCRIPT & SOCIAL POST WITH GEMINI ---
 client = genai.Client(api_key=GEMINI_API_KEY)
 length_guidance = (
     "45 to 55 seconds, approximately 115-135 words."
@@ -488,6 +561,7 @@ Requirements:
 - narration must be natural spoken prose only: no stage directions, bullets or Markdown.
 - Structure narration into distinct, well-paced paragraphs separated by a blank line (\\n\\n) between each major teaching point, Scripture reflection, and the closing prayer so the narrator pauses naturally between points.
 - card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
+- social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
 - Preserve the study's theological meaning and Scripture references. Do not invent quotations
   or claim that a paraphrase is a direct Bible quotation.
 - Create a suitable YouTube title and a helpful description.
@@ -502,6 +576,7 @@ Return only valid JSON:
   "youtube_title": "Compelling title | Scripture Study",
   "youtube_description": "YouTube description with Scripture references and prayer",
   "card_subtitle": "Short anchor Scripture or takeaway",
+  "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
   "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight.\\n\\nParagraph 3 core truth.\\n\\nParagraph 4 practical application.\\n\\nParagraph 5 closing prayer."
 }}
 """
@@ -583,6 +658,21 @@ def parse_json_response(raw_text):
     return json.loads(text)
 
 
+def build_fallback_social_post(title, scripture, details_html, summary_text):
+    """Create a clean, reflective post from the Details column if social_post is absent."""
+    plain_details = re.sub(r"<[^>]+>", " ", str(details_html or ""))
+    plain_details = re.sub(r"\s+", " ", html.unescape(plain_details)).strip()
+    core_text = plain_details or str(summary_text or "").strip()
+    excerpt = textwrap.shorten(core_text, width=320, placeholder="...")
+    verse_tag = f" ({scripture})" if scripture else ""
+    return (
+        f"{title}{verse_tag}\n\n"
+        f"{excerpt}\n\n"
+        f"How does this truth challenge the way you walk with God today?\n\n"
+        f"#BibleStudy #Scripture #ChristianLiving #Faith"
+    )
+
+
 script_response = generate_with_fallback(prompt)
 script_data = parse_json_response(script_response.text)
 narration = str(script_data.get("narration", "")).strip()
@@ -595,6 +685,11 @@ youtube_description = str(
     or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
 ).strip()
 card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
+social_post_body = str(script_data.get("social_post") or "").strip()
+if not social_post_body:
+    social_post_body = build_fallback_social_post(
+        study_title, study_scripture, study_details, study_summary
+    )
 
 # --- 6. SYNTHESIZE VOICEOVER ---
 selected_voice = voice_choice or "en-ZA-LukeNeural"
@@ -856,7 +951,7 @@ if not os.path.isfile(VIDEO_PATH) or os.path.getsize(VIDEO_PATH) < 10_000:
     raise RuntimeError("Video render did not produce a valid MP4 file.")
 
 
-# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW ---
+# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW & POST COMMENT ---
 video_body = {
     "snippet": {
         "title": youtube_title,
@@ -893,14 +988,26 @@ if not video_id:
     raise RuntimeError(f"YouTube upload returned no video ID: {upload_response}")
 
 youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+final_social_post = (
+    social_post_body
+    if youtube_url in social_post_body
+    else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
+)
+
+# Post the thought-provoking post directly as a YouTube comment
+comment_status = post_youtube_comment(video_id, social_post_body)
+
 sheets_call_with_retry(
     sheet.batch_update,
     [
         {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
         {"range": gspread.utils.rowcol_to_a1(target_row, STATUS_COL), "values": [["Pending Review"]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
     ],
 )
 print(f"Uploaded video as Unlisted (Pending Review): {youtube_url}")
+print(f"Saved generated post to Column {SOCIAL_POST_COL} and comment status '{comment_status}' to Column {COMMENT_STATUS_COL} (Row {target_row}).")
 
 try:
     send_review_notification(
@@ -908,6 +1015,8 @@ try:
         study_title,
         youtube_url,
         scheduled_sast=study_scheduled_sast,
+        social_post=final_social_post,
+        comment_status=comment_status,
     )
 except Exception as exc:
     # The video and sheet update have succeeded; don't mark the whole run failed
