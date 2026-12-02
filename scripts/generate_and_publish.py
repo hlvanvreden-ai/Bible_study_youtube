@@ -22,6 +22,7 @@ from google.genai import types
 from google.oauth2.service_account import Credentials as ServiceAccountCredentials
 from google.oauth2.credentials import Credentials as UserCredentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 from moviepy.editor import AudioFileClip, CompositeAudioClip, ImageClip
 from moviepy.audio.fx.all import audio_loop
@@ -78,6 +79,20 @@ def ensure_future_sast_iso(raw_sched_str):
         fallback = now + timedelta(minutes=30)
         print(f"Could not parse scheduled date '{raw_sched_str}'; using {fallback.isoformat()}.")
         return fallback.isoformat(timespec="seconds")
+
+
+def format_iso_to_sast(raw_iso_str, fallback_iso=""):
+    """Convert a YouTube ISO-8601 timestamp into SAST (+02:00) string."""
+    value = str(raw_iso_str or "").strip()
+    if not value:
+        return fallback_iso
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=SAST_TZ)
+        return parsed.astimezone(SAST_TZ).isoformat(timespec="seconds")
+    except ValueError:
+        return fallback_iso or value
 
 
 def youtube_video_id(url):
@@ -289,6 +304,24 @@ yt_creds = UserCredentials.from_authorized_user_info(YOUTUBE_TOKEN_INFO)
 youtube = build("youtube", "v3", credentials=yt_creds)
 
 
+def get_youtube_video_details(video_id):
+    """Fetch current privacyStatus, publishedAt, and title from YouTube to verify row-to-video match."""
+    resp = youtube.videos().list(part="snippet,status", id=video_id).execute()
+    items = resp.get("items", [])
+    if not items:
+        return None
+    item = items[0]
+    snippet = item.get("snippet", {})
+    status = item.get("status", {})
+    return {
+        "video_id": video_id,
+        "yt_title": str(snippet.get("title", "")).strip(),
+        "published_at": str(snippet.get("publishedAt", "")).strip(),
+        "privacy_status": str(status.get("privacyStatus", "")).strip().lower(),
+        "publish_at": str(status.get("publishAt", "")).strip(),
+    }
+
+
 def post_youtube_comment(video_id, comment_text):
     """Post a top-level comment on the YouTube video and return a status label."""
     text = str(comment_text or "").strip()
@@ -474,38 +507,101 @@ for row_number, row in enumerate(records, start=2):
     if status != "approved":
         continue
 
+    row_title = str(value_from_row(row, "Title", default="Untitled Study")).strip()
     video_url = str(value_from_row(row, "YouTube URL")).strip()
     video_id = youtube_video_id(video_url)
     if not video_id:
-        print(f"Row {row_number} is Approved but has no valid YouTube URL; skipping.")
+        print(f"Row {row_number} ('{row_title}') is Approved but has no valid YouTube URL; skipping.")
         continue
 
-    scheduled_at = ensure_future_sast_iso(
-        str(value_from_row(row, "Scheduled Date")).strip()
-    )
-    print(f"Scheduling approved row {row_number}, video {video_id}, for {scheduled_at}.")
+    # Verify the corresponding YouTube video exists and check its live visibility first
+    live_info = get_youtube_video_details(video_id)
+    if live_info is None:
+        print(f"WARNING: Row {row_number} ('{row_title}') references video {video_id}, which was not found on YouTube.")
+        sheets_call_with_retry(
+            sheet.update_cell,
+            row_number,
+            STATUS_COL,
+            "Missing on YouTube",
+        )
+        continue
 
-    youtube.videos().update(
-        part="status",
-        body={
-            "id": video_id,
-            "status": {
-                "privacyStatus": "private",
-                "publishAt": scheduled_at,
-                "selfDeclaredMadeForKids": False,
-                "embeddable": True,
+    print(
+        f"Matched Row {row_number} ('{row_title}') -> YouTube Video {video_id} "
+        f"('{live_info['yt_title']}'), current privacyStatus='{live_info['privacy_status']}'."
+    )
+
+    existing_sched = str(value_from_row(row, "Scheduled Date")).strip()
+    existing_social_post = str(value_from_row(row, "Social Post")).strip()
+    existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
+
+    # Case A: Video was already manually made Public on YouTube
+    if live_info["privacy_status"] == "public":
+        published_sast = format_iso_to_sast(
+            live_info["published_at"],
+            fallback_iso=existing_sched or datetime.now(SAST_TZ).isoformat(timespec="seconds"),
+        )
+        print(
+            f"Row {row_number} ('{row_title}', video {video_id}) is already Public on YouTube "
+            f"(publishedAt={published_sast}). Syncing sheet to 'Published' without calling publishAt."
+        )
+        batch_updates = [
+            {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[published_sast]]},
+            {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Published"]]},
+        ]
+        if existing_social_post and existing_comment_status.casefold() != "posted":
+            comment_result = post_youtube_comment(video_id, existing_social_post)
+            batch_updates.append(
+                {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
+            )
+        sheets_call_with_retry(sheet.batch_update, batch_updates)
+        print(f"Row {row_number} ('{row_title}') synced as Published.")
+        sys.exit(0)
+
+    # Case B: Video is still Unlisted or Private -> Schedule it via publishAt
+    scheduled_at = ensure_future_sast_iso(existing_sched)
+    print(f"Scheduling approved row {row_number} ('{row_title}'), video {video_id}, for {scheduled_at}.")
+
+    try:
+        youtube.videos().update(
+            part="status",
+            body={
+                "id": video_id,
+                "status": {
+                    "privacyStatus": "private",
+                    "publishAt": scheduled_at,
+                    "selfDeclaredMadeForKids": False,
+                    "embeddable": True,
+                },
             },
-        },
-    ).execute()
+        ).execute()
+        final_status = "Scheduled"
+        final_date = scheduled_at
+    except HttpError as exc:
+        err_text = str(exc)
+        if "invalidPublishAt" in err_text:
+            recheck = get_youtube_video_details(video_id)
+            if recheck and recheck["privacy_status"] == "public":
+                final_status = "Published"
+                final_date = format_iso_to_sast(
+                    recheck["published_at"],
+                    fallback_iso=existing_sched or datetime.now(SAST_TZ).isoformat(timespec="seconds"),
+                )
+                print(
+                    f"YouTube reported invalidPublishAt because video {video_id} ('{recheck['yt_title']}') "
+                    f"is already Public. Updating Row {row_number} to '{final_status}' ({final_date})."
+                )
+            else:
+                raise
+        else:
+            raise
 
     batch_updates = [
-        {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[scheduled_at]]},
-        {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Scheduled"]]},
+        {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[final_date]]},
+        {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [[final_status]]},
     ]
 
     # Retry posting the YouTube comment if Stage 1 did not post it yet
-    existing_social_post = str(value_from_row(row, "Social Post")).strip()
-    existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
     if existing_social_post and existing_comment_status.casefold() != "posted":
         comment_result = post_youtube_comment(video_id, existing_social_post)
         batch_updates.append(
@@ -513,7 +609,7 @@ for row_number, row in enumerate(records, start=2):
         )
 
     sheets_call_with_retry(sheet.batch_update, batch_updates)
-    print(f"Row {row_number} successfully scheduled.")
+    print(f"Row {row_number} ('{row_title}') successfully updated to {final_status}.")
     sys.exit(0)
 
 
