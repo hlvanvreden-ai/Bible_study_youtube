@@ -650,7 +650,7 @@ local_music = download_drive_asset(
     music_ref, "drive_music", fallback_folder_name=MUSIC_FOLDER_NAME, row_index=target_row
 )
 
-# --- 5. GENERATE THE DEVOTIONAL SCRIPT & SOCIAL POST WITH GEMINI ---
+# --- 5. GENERATE THE DEVOTIONAL SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
 client = genai.Client(api_key=GEMINI_API_KEY)
 length_guidance = (
     "45 to 55 seconds, approximately 115-135 words."
@@ -668,6 +668,7 @@ Requirements:
 - narration must be natural spoken prose only: no stage directions, bullets or Markdown.
 - Structure narration into distinct, well-paced paragraphs separated by a blank line (\\n\\n) between each major teaching point, Scripture reflection, and the closing prayer so the narrator pauses naturally between points.
 - card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
+- thumbnail_hook must be a bold, high-contrast 3 to 5 word uppercase hook for the YouTube thumbnail (e.g., STOP FEARING THE STORM or GOD'S HIDDEN PROMISE) with no trailing punctuation.
 - social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
 - Preserve the study's theological meaning and Scripture references. Do not invent quotations
   or claim that a paraphrase is a direct Bible quotation.
@@ -683,6 +684,7 @@ Return only valid JSON:
   "youtube_title": "Compelling title | Scripture Study",
   "youtube_description": "YouTube description with Scripture references and prayer",
   "card_subtitle": "Short anchor Scripture or takeaway",
+  "thumbnail_hook": "3 TO 5 WORD HOOK",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
   "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight.\\n\\nParagraph 3 core truth.\\n\\nParagraph 4 practical application.\\n\\nParagraph 5 closing prayer."
 }}
@@ -792,6 +794,12 @@ youtube_description = str(
     or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
 ).strip()
 card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
+
+raw_hook = str(script_data.get("thumbnail_hook") or "").strip().upper().rstrip(".!?:;,")
+if not raw_hook or len(raw_hook.split()) > 6:
+    raw_hook = " ".join(study_title.upper().split()[:4]) or "BIBLE STUDY"
+thumbnail_hook = raw_hook
+
 social_post_body = str(script_data.get("social_post") or "").strip()
 if not social_post_body:
     social_post_body = build_fallback_social_post(
@@ -867,7 +875,7 @@ VOICE_PATH = "voiceover.mp3"
 asyncio.run(synthesize_voiceover(narration, VOICE_PATH))
 
 
-# --- 7. BUILD A SINGLE-SLIDE VIDEO CARD ---
+# --- 7. BUILD SINGLE-SLIDE VIDEO CARD & CUSTOM YOUTUBE THUMBNAIL ---
 PALETTES = {
     "navy_gold": ((20, 30, 48), "#F4EAD4", "#FFFFFF"),
     "forest_cream": ((24, 42, 34), "#E9DFC8", "#F8F9FA"),
@@ -1002,8 +1010,114 @@ def make_video_card(output_path, background_path=""):
     canvas.save(output_path, format="PNG", optimize=True)
 
 
+def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_path="", theme_name="navy_gold"):
+    """
+    Renders a high-contrast 1280x720 YouTube thumbnail (< 2MB JPEG) using Pillow,
+    combining the downloaded Drive background, a dark radial vignette, a 3-5 word
+    hook, and a scripture reference badge.
+    """
+    width, height = 1280, 720
+    t_bg_rgb, t_heading_color, t_body_color = PALETTES.get(theme_name, PALETTES["navy_gold"])
+    base_color = tuple(int(c) for c in t_bg_rgb)
+
+    # 1. Load & fit background image (or fallback to palette color)
+    if background_path and os.path.isfile(background_path):
+        try:
+            with Image.open(background_path) as source:
+                canvas = ImageOps.fit(source.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS)
+        except Exception as exc:
+            print(f"WARNING: Thumbnail background failed ({exc}); using theme color.")
+            canvas = Image.new("RGB", (width, height), base_color)
+    else:
+        canvas = Image.new("RGB", (width, height), base_color)
+
+    # 2. Apply dark cinematic radial vignette so bright text pops on mobile screens
+    y_grid, x_grid = np.ogrid[:height, :width]
+    center_x, center_y = width / 2.0, height / 2.0
+    dist = np.sqrt(((x_grid - center_x) / (width * 0.55)) ** 2 + ((y_grid - center_y) / (height * 0.55)) ** 2)
+    alpha_mask = np.clip(115 + (dist ** 1.6) * 95, 115, 225).astype(np.uint8)
+
+    vignette_rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    vignette_rgba[:, :, 3] = alpha_mask
+    vignette_img = Image.fromarray(vignette_rgba, mode="RGBA")
+    canvas = Image.alpha_composite(canvas.convert("RGBA"), vignette_img).convert("RGB")
+
+    draw = ImageDraw.Draw(canvas)
+
+    # 3. Subtle outer border frame matching video card branding
+    draw.rounded_rectangle(
+        (24, 24, width - 24, height - 24),
+        radius=20,
+        outline=t_heading_color,
+        width=4,
+    )
+
+    # 4. Top Scripture Reference Pill Badge
+    badge_text = (scripture_text or "BIBLE STUDY").upper().strip()
+    if len(badge_text) > 34:
+        badge_text = badge_text[:31].rsplit(" ", 1)[0] + "..."
+    badge_font = load_font(30, bold=True)
+    badge_bbox = draw.textbbox((0, 0), badge_text, font=badge_font)
+    badge_w = (badge_bbox[2] - badge_bbox[0]) + 56
+    badge_h = 54
+    badge_x = (width - badge_w) // 2
+    badge_y = 78
+
+    draw.rounded_rectangle(
+        (badge_x, badge_y, badge_x + badge_w, badge_y + badge_h),
+        radius=27,
+        fill=t_heading_color,
+    )
+    draw.text(
+        (width // 2, badge_y + badge_h // 2),
+        badge_text,
+        font=badge_font,
+        fill=base_color,
+        anchor="mm",
+    )
+
+    # 5. Center 3-5 Word High-Contrast Hook with Drop Shadow
+    hook_font = load_font(96, bold=True)
+    max_hook_width = int(width * 0.84)
+    hook_lines = wrap_to_width(draw, hook_text, hook_font, max_hook_width)[:3]
+
+    if len(hook_lines) >= 3:
+        hook_font = load_font(78, bold=True)
+        hook_lines = wrap_to_width(draw, hook_text, hook_font, max_hook_width)[:3]
+
+    line_height = int(hook_font.size * 1.18)
+    total_text_h = line_height * len(hook_lines)
+    start_y = ((height - total_text_h) // 2) + 28
+
+    for line in hook_lines:
+        line_y = start_y + (line_height // 2)
+        draw.text((width // 2 + 5, line_y + 5), line, font=hook_font, fill=(0, 0, 0), anchor="mm")
+        draw.text((width // 2, line_y), line, font=hook_font, fill=t_body_color, anchor="mm")
+        start_y += line_height
+
+    # 6. Bottom Gold Accent Bar
+    bar_w = 180
+    draw.rounded_rectangle(
+        ((width - bar_w) // 2, height - 86, (width + bar_w) // 2, height - 78),
+        radius=4,
+        fill=t_heading_color,
+    )
+
+    canvas.save(output_path, format="JPEG", quality=88, optimize=True)
+    print(f"Generated 1280x720 YouTube thumbnail ('{hook_text}') -> {output_path}")
+
+
 CARD_PATH = "video_card.png"
 make_video_card(CARD_PATH, local_background)
+
+THUMBNAIL_PATH = "youtube_thumbnail.jpg"
+make_youtube_thumbnail(
+    output_path=THUMBNAIL_PATH,
+    hook_text=thumbnail_hook,
+    scripture_text=study_scripture,
+    background_path=local_background,
+    theme_name=visual_theme,
+)
 
 # --- 8. ASSEMBLE VIDEO AND AUDIO ---
 VIDEO_PATH = "bible_study_video.mp4"
@@ -1058,7 +1172,7 @@ if not os.path.isfile(VIDEO_PATH) or os.path.getsize(VIDEO_PATH) < 10_000:
     raise RuntimeError("Video render did not produce a valid MP4 file.")
 
 
-# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW & POST COMMENT ---
+# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW, SET THUMBNAIL & POST COMMENT ---
 video_body = {
     "snippet": {
         "title": youtube_title,
@@ -1093,6 +1207,19 @@ while upload_response is None:
 video_id = upload_response.get("id") if upload_response else None
 if not video_id:
     raise RuntimeError(f"YouTube upload returned no video ID: {upload_response}")
+
+# Upload custom 1280x720 thumbnail
+if os.path.isfile(THUMBNAIL_PATH):
+    try:
+        if is_short:
+            time.sleep(8)
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(THUMBNAIL_PATH, mimetype="image/jpeg"),
+        ).execute()
+        print(f"Custom thumbnail uploaded successfully for video {video_id}.")
+    except Exception as thumb_err:
+        print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
 
 youtube_url = f"https://www.youtube.com/watch?v={video_id}"
 final_social_post = (
