@@ -47,7 +47,7 @@ MUSIC_FOLDER_NAME = os.environ.get("MUSIC_FOLDER_NAME", "Bible Study Soundtracks
 
 # Optional explicit mapping of Sheet Category (Column C) -> YouTube Playlist ID.
 # Can be populated here or via GitHub Secret YOUTUBE_PLAYLIST_MAP_JSON='{"Word Studies": "PL..."}'.
-# Any category not listed here is automatically matched by title against your channel's playlists.
+# Any category not listed here is automatically matched or created as a Public playlist on your channel.
 CATEGORY_PLAYLIST_IDS = {
     # "word studies": "PLxxxxxxxxxxxxxxxx",
     # "theology & covenant": "PLxxxxxxxxxxxxxxxx",
@@ -62,6 +62,8 @@ if _env_playlist_map:
                 CATEGORY_PLAYLIST_IDS[str(_k).strip().casefold()] = str(_v).strip()
     except Exception as _exc:
         print(f"WARNING: Could not parse YOUTUBE_PLAYLIST_MAP_JSON: {_exc}")
+
+_CHANNEL_PLAYLIST_CACHE = None
 
 SAST_TZ = timezone(timedelta(hours=2))
 MODEL_NAMES = [
@@ -353,12 +355,16 @@ def get_youtube_video_details(video_id):
     }
 
 
-def resolve_playlist_for_category(category_name):
+def resolve_playlist_for_category(category_name, auto_create=True):
     """
     Resolve a Sheet Category (Column C) to (playlist_id, playlist_title).
     1. Checks explicit CATEGORY_PLAYLIST_IDS map (case-insensitive).
-    2. Falls back to matching existing playlists on the authenticated YouTube channel.
+    2. Matches existing playlists on the authenticated YouTube channel.
+    3. If not found and auto_create=True, automatically creates a new Public playlist
+       titled after category_name and caches its ID.
     """
+    global _CHANNEL_PLAYLIST_CACHE
+
     cat_raw = str(category_name or "").strip()
     if not cat_raw:
         return None, None
@@ -368,31 +374,33 @@ def resolve_playlist_for_category(category_name):
         return CATEGORY_PLAYLIST_IDS[cat_key], cat_raw
 
     try:
-        channel_playlists = []
-        page_token = None
-        while True:
-            resp = youtube.playlists().list(
-                part="snippet",
-                mine=True,
-                maxResults=50,
-                pageToken=page_token,
-            ).execute()
-            for item in resp.get("items", []):
-                pl_id = item.get("id", "")
-                pl_title = str(item.get("snippet", {}).get("title", "")).strip()
-                if pl_id and pl_title:
-                    channel_playlists.append((pl_id, pl_title))
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
+        if _CHANNEL_PLAYLIST_CACHE is None:
+            channel_playlists = []
+            page_token = None
+            while True:
+                resp = youtube.playlists().list(
+                    part="snippet",
+                    mine=True,
+                    maxResults=50,
+                    pageToken=page_token,
+                ).execute()
+                for item in resp.get("items", []):
+                    pl_id = item.get("id", "")
+                    pl_title = str(item.get("snippet", {}).get("title", "")).strip()
+                    if pl_id and pl_title:
+                        channel_playlists.append((pl_id, pl_title))
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+            _CHANNEL_PLAYLIST_CACHE = channel_playlists
 
         # 1. Exact case-insensitive title match
-        for pl_id, pl_title in channel_playlists:
+        for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
             if pl_title.casefold() == cat_key:
                 return pl_id, pl_title
 
         # 2. Substring match (e.g., Category "Psalms & Prayer" matches playlist "Psalms & Prayer Studies")
-        for pl_id, pl_title in channel_playlists:
+        for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
             pl_lower = pl_title.casefold()
             if cat_key in pl_lower or pl_lower in cat_key:
                 return pl_id, pl_title
@@ -400,13 +408,37 @@ def resolve_playlist_for_category(category_name):
         # 3. Primary keyword token match (words >= 4 chars)
         cat_tokens = {w for w in re.findall(r"[a-z0-9]+", cat_key) if len(w) >= 4}
         if cat_tokens:
-            for pl_id, pl_title in channel_playlists:
+            for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
                 pl_tokens = {w for w in re.findall(r"[a-z0-9]+", pl_title.casefold()) if len(w) >= 4}
                 if cat_tokens & pl_tokens:
                     return pl_id, pl_title
 
+        # 4. Automatically create a new Public playlist if none matched
+        if auto_create:
+            new_title = cat_raw[:150]
+            print(f"Creating new Public YouTube playlist '{new_title}' for category '{cat_raw}'...")
+            created = youtube.playlists().insert(
+                part="snippet,status",
+                body={
+                    "snippet": {
+                        "title": new_title,
+                        "description": f"Daily verse-by-verse Bible studies and devotionals in {new_title}.",
+                        "defaultLanguage": "en",
+                    },
+                    "status": {
+                        "privacyStatus": "public",
+                    },
+                },
+            ).execute()
+            new_pl_id = created.get("id", "")
+            if new_pl_id:
+                _CHANNEL_PLAYLIST_CACHE.append((new_pl_id, new_title))
+                CATEGORY_PLAYLIST_IDS[cat_key] = new_pl_id
+                print(f"Created Public YouTube playlist '{new_title}' ({new_pl_id}).")
+                return new_pl_id, new_title
+
     except Exception as exc:
-        print(f"WARNING: Could not list channel playlists for category '{cat_raw}': {exc}")
+        print(f"WARNING: Could not resolve/create YouTube playlist for category '{cat_raw}': {exc}")
 
     return None, None
 
@@ -417,9 +449,9 @@ def assign_video_to_category_playlist(video_id, category_name):
     if not video_id or not cat_clean:
         return "Skipped (No Category)"
 
-    playlist_id, playlist_title = resolve_playlist_for_category(cat_clean)
+    playlist_id, playlist_title = resolve_playlist_for_category(cat_clean, auto_create=True)
     if not playlist_id:
-        print(f"No matching YouTube playlist found for category '{cat_clean}'; skipping playlist routing.")
+        print(f"Could not resolve or create YouTube playlist for category '{cat_clean}'; skipping playlist routing.")
         return f"Unmatched ({cat_clean})"
 
     try:
@@ -1366,7 +1398,7 @@ if os.path.isfile(THUMBNAIL_PATH):
     except Exception as thumb_err:
         print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
 
-# Route video into its Category YouTube Playlist
+# Route video into its Category YouTube Playlist (auto-creating a Public playlist if none exists)
 playlist_status = assign_video_to_category_playlist(video_id, study_category)
 
 youtube_url = f"https://www.youtube.com/watch?v={video_id}"
