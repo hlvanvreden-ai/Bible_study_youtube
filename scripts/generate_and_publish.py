@@ -549,8 +549,8 @@ def value_from_row(row, *possible_names, default=""):
     return default
 
 
-def get_fallback_drive_asset(folder_name, row_index):
-    """Find a Drive folder by name and deterministically pick a file by row_index."""
+def get_fallback_drive_asset(folder_name, row_index, asset_kind="image"):
+    """Find a Drive folder by name and cycle sequentially across ALL matching media files."""
     if not folder_name:
         return None, None
     try:
@@ -570,22 +570,34 @@ def get_fallback_drive_asset(folder_name, row_index):
             return None, None
 
         folder_id = folders[0]["id"]
+        mime_filter = "mimeType contains 'audio/'" if asset_kind == "audio" else "mimeType contains 'image/'"
         q_files = (
             f"'{folder_id}' in parents and "
-            "mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+            f"{mime_filter} and trashed = false"
         )
         files = (
             drive_service.files()
-            .list(q=q_files, orderBy="name", fields="files(id,name)", pageSize=100)
+            .list(q=q_files, orderBy="name", fields="files(id,name)", pageSize=1000)
             .execute()
             .get("files", [])
         )
         if not files:
-            print(f"WARNING: Fallback Drive folder '{folder_name}' is empty.")
+            print(f"WARNING: Fallback Drive folder '{folder_name}' has no {asset_kind} files.")
             return None, None
 
-        chosen = files[row_index % len(files)]
-        print(f"Selected rotating Drive asset from '{folder_name}': {chosen['name']} ({chosen['id']}).")
+        # Count already-rendered videos so sequential runs advance 0, 1, 2, ... without skipping even/odd rows
+        rendered_statuses = {"pending review", "review", "approved", "scheduled", "published"}
+        rendered_count = sum(
+            1
+            for r in records
+            if str(value_from_row(r, "Video Status")).strip().casefold() in rendered_statuses
+        )
+        pick_idx = rendered_count % len(files)
+        chosen = files[pick_idx]
+        print(
+            f"Selected rotating {asset_kind} [{pick_idx + 1}/{len(files)}] from '{folder_name}': "
+            f"{chosen['name']} ({chosen['id']})."
+        )
         return chosen["id"], chosen["name"]
     except Exception as exc:
         print(f"WARNING: Could not list fallback Drive folder '{folder_name}': {exc}")
