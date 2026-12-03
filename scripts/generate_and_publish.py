@@ -25,7 +25,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 from moviepy.editor import AudioFileClip, CompositeAudioClip, CompositeVideoClip, ImageClip
-from moviepy.audio.fx.all import audio_loop
+from moviepy.audio.fx.all import audio_loop, audio_fadein, audio_fadeout
 
 
 # GitHub Actions logs should appear immediately.
@@ -330,6 +330,7 @@ YOUTUBE_URL_COL = ensure_column("YouTube URL")
 SOCIAL_POST_COL = ensure_column("Social Post")
 COMMENT_STATUS_COL = ensure_column("Comment Status")
 PLAYLIST_STATUS_COL = ensure_column("Playlist Status")
+MIX_LEVEL_COL = ensure_column("Mix Level")
 
 records = sheet.get_all_records()
 drive_service = build("drive", "v3", credentials=sheets_creds)
@@ -830,8 +831,12 @@ visual_theme = str(value_from_row(study, "Visual Theme", default="navy_gold")).s
 voice_choice = str(value_from_row(study, "Voice Style")).strip()
 music_ref = str(value_from_row(study, "Music Track")).strip()
 background_ref = str(value_from_row(study, "Background Image")).strip()
+mix_level_raw = str(value_from_row(study, "Mix Level", default="Balanced")).strip()
 
-print(f"Rendering row {target_row}: {study_title} ({video_format} | Category: {study_category or 'General'}).")
+print(
+    f"Rendering row {target_row}: {study_title} ({video_format} | "
+    f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'})."
+)
 
 local_background = download_drive_asset(
     background_ref, "drive_background", fallback_folder_name=BG_FOLDER_NAME, row_index=target_row
@@ -1037,7 +1042,7 @@ def clean_narration(raw_text):
 async def synthesize_voiceover(text, output_path):
     """
     Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
-    (in seconds) so burned-in phrase captions stay tightly synchronized to speech.
+    (in seconds) so burned-in phrase captions and audio ducking stay tightly synchronized.
     """
     cleaned = clean_narration(text)
     if not cleaned:
@@ -1070,7 +1075,7 @@ async def synthesize_voiceover(text, output_path):
                             word_events.append((start_sec, start_sec + dur_sec, word_text))
 
             if os.path.isfile(output_path) and os.path.getsize(output_path) > 1000:
-                print(f"Captured {len(word_events)} word-boundary events for burned-in captions.")
+                print(f"Captured {len(word_events)} word-boundary events for captions & audio ducking.")
                 return word_events, cleaned
             raise RuntimeError("TTS returned an empty or unusually small audio file.")
         except Exception as exc:
@@ -1453,6 +1458,187 @@ def build_caption_clips(cues, video_w, video_h):
     return caption_clips
 
 
+# --- 7b. MULTI-TRACK AUDIO NORMALIZATION & SPEECH-DRIVEN DUCKING ---
+MIX_LEVEL_PRESETS = {
+    "mute": 0.00,
+    "off": 0.00,
+    "none": 0.00,
+    "subtle": 0.08,
+    "low": 0.08,
+    "balanced": 0.12,
+    "default": 0.12,
+    "medium": 0.12,
+    "present": 0.18,
+    "high": 0.18,
+}
+
+
+def resolve_mix_level(raw_value):
+    """
+    Parse Mix Level from Google Sheets ('Subtle', 'Balanced', 'Present', 'Mute',
+    or numeric percentages like '10%' or '0.10') into a base amplitude multiplier.
+    """
+    val = str(raw_value or "").strip().casefold()
+    if not val:
+        return MIX_LEVEL_PRESETS["balanced"], "Balanced"
+    if val in MIX_LEVEL_PRESETS:
+        return MIX_LEVEL_PRESETS[val], val.capitalize()
+
+    try:
+        if val.endswith("%"):
+            parsed = float(val[:-1].strip()) / 100.0
+        else:
+            parsed = float(val)
+            if parsed > 1.0:
+                parsed /= 100.0
+        clamped = max(0.0, min(parsed, 0.50))
+        return clamped, f"Custom ({clamped:.2f})"
+    except ValueError:
+        print(f"WARNING: Unrecognized Mix Level '{raw_value}'; defaulting to Balanced (0.12).")
+        return MIX_LEVEL_PRESETS["balanced"], "Balanced"
+
+
+def normalize_audio_clip_rms(clip, target_dbfs=-18.0):
+    """
+    Normalize a MoviePy AudioClip's active RMS loudness to target_dbfs (with peak safety)
+    so quiet and loud Google Drive soundtracks enter the mix at a uniform baseline.
+    """
+    try:
+        samples = clip.to_soundarray(fps=22050)
+        if samples is None or len(samples) == 0:
+            return clip
+
+        mono = samples.mean(axis=1) if samples.ndim > 1 else samples
+        abs_mono = np.abs(mono)
+        peak = float(np.max(abs_mono))
+        if peak < 1e-6:
+            return clip
+
+        # Measure active RMS (ignoring near-silent intro/outro tails below 5% of peak)
+        active = mono[abs_mono > (peak * 0.05)]
+        rms = float(np.sqrt(np.mean(np.square(active if len(active) > 0 else mono))))
+        if rms < 1e-6:
+            return clip
+
+        target_linear_rms = 10.0 ** (target_dbfs / 20.0)
+        gain = target_linear_rms / rms
+        # Cap gain so quiet tracks don't clip above -1 dBFS (0.891)
+        max_safe_gain = 0.891 / peak
+        applied_gain = min(gain, max_safe_gain)
+        current_dbfs = 20.0 * np.log10(rms)
+        print(
+            f"Normalized soundtrack loudness from {current_dbfs:.1f} dBFS "
+            f"(gain={applied_gain:.2f}x)."
+        )
+        return clip.volumex(applied_gain)
+    except Exception as exc:
+        print(f"WARNING: RMS normalization skipped ({exc}); using raw soundtrack level.")
+        return clip
+
+
+def build_speech_intervals(word_events, voice_duration, merge_gap=0.42):
+    """
+    Merge consecutive spoken words separated by less than merge_gap (0.42s) into
+    continuous speech intervals so background music stays steady across words within a
+    sentence and swells cleanly during the ~0.9s contemplative paragraph pauses.
+    """
+    if not word_events:
+        return [(0.15, max(voice_duration - 0.15, 0.25))]
+
+    raw_spans = []
+    for start_s, end_s, token in word_events:
+        if str(token).strip() and str(token).strip() != "...":
+            raw_spans.append((max(0.0, float(start_s)), max(float(end_s), float(start_s) + 0.08)))
+
+    if not raw_spans:
+        return [(0.15, max(voice_duration - 0.15, 0.25))]
+
+    raw_spans.sort(key=lambda item: item[0])
+    merged = [list(raw_spans[0])]
+    for start_s, end_s in raw_spans[1:]:
+        if start_s - merged[-1][1] <= merge_gap:
+            merged[-1][1] = max(merged[-1][1], end_s)
+        else:
+            merged.append([start_s, end_s])
+
+    return [(s, e) for s, e in merged]
+
+
+def build_ducked_music_track(
+    raw_music_clip,
+    total_duration,
+    base_gain,
+    word_events,
+    voice_duration,
+    duck_ratio=0.45,
+    ramp_sec=0.18,
+):
+    """
+    Loop, RMS-normalize, and dynamically duck the background music track:
+    - Ducks smoothly to (base_gain * duck_ratio) while the narrator speaks
+    - Swells gently back to base_gain during paragraph pauses and the outro tail
+    - Applies clean fade-in and fade-out at the boundaries
+    """
+    normalized = normalize_audio_clip_rms(raw_music_clip, target_dbfs=-18.0)
+    looped = audio_loop(normalized, duration=total_duration)
+    speech_spans = build_speech_intervals(word_events, voice_duration, merge_gap=0.42)
+    ducked_gain = base_gain * duck_ratio
+
+    print(
+        f"Applying dynamic audio ducking across {len(speech_spans)} speech block(s): "
+        f"pause_gain={base_gain:.3f}, speech_gain={ducked_gain:.3f}."
+    )
+
+    def apply_ducking_envelope(get_frame, t):
+        frame = get_frame(t)
+        if np.isscalar(t):
+            times = np.array([float(t)], dtype=np.float64)
+            scalar_mode = True
+        else:
+            times = np.asarray(t, dtype=np.float64)
+            scalar_mode = False
+
+        env = np.full(times.shape, base_gain, dtype=np.float64)
+        for sp_start, sp_end in speech_spans:
+            # Smooth linear ramp-down before speech starts and ramp-up after speech ends
+            r_in_start = sp_start - ramp_sec
+            r_out_end = sp_end + ramp_sec
+            if times[-1] < r_in_start or times[0] > r_out_end:
+                continue
+
+            # Fade down into speech
+            in_mask = (times >= r_in_start) & (times < sp_start)
+            if np.any(in_mask):
+                alpha = (times[in_mask] - r_in_start) / max(ramp_sec, 1e-4)
+                local_gain = base_gain + alpha * (ducked_gain - base_gain)
+                env[in_mask] = np.minimum(env[in_mask], local_gain)
+
+            # Active speech hold
+            hold_mask = (times >= sp_start) & (times <= sp_end)
+            if np.any(hold_mask):
+                env[hold_mask] = np.minimum(env[hold_mask], ducked_gain)
+
+            # Fade up after speech
+            out_mask = (times > sp_end) & (times <= r_out_end)
+            if np.any(out_mask):
+                alpha = (times[out_mask] - sp_end) / max(ramp_sec, 1e-4)
+                local_gain = ducked_gain + alpha * (base_gain - ducked_gain)
+                env[out_mask] = np.minimum(env[out_mask], local_gain)
+
+        if scalar_mode:
+            return frame * float(env[0])
+        if frame.ndim == 2:
+            return frame * env[:, np.newaxis]
+        return frame * env
+
+    ducked_clip = looped.fl(apply_ducking_envelope, keep_duration=True)
+    fade_in_dur = min(0.8, total_duration * 0.15)
+    fade_out_dur = min(1.4, total_duration * 0.25)
+    ducked_clip = audio_fadein(ducked_clip, fade_in_dur)
+    ducked_clip = audio_fadeout(ducked_clip, fade_out_dur)
+    return ducked_clip
+
+
 CARD_PATH = "video_card.png"
 make_video_card(CARD_PATH, local_background)
 
@@ -1465,7 +1651,7 @@ make_youtube_thumbnail(
     theme_name=visual_theme,
 )
 
-# --- 8. ASSEMBLE VIDEO, BURNED-IN CAPTIONS & AUDIO ---
+# --- 8. ASSEMBLE VIDEO, BURNED-IN CAPTIONS & DUCKED MULTI-TRACK AUDIO ---
 VIDEO_PATH = "bible_study_video.mp4"
 voice_clip = None
 music_clip = None
@@ -1479,11 +1665,22 @@ try:
     duration = max(voice_clip.duration + 1.5, 5.0)
     audio_layers = [voice_clip]
 
-    if local_music and os.path.isfile(local_music):
+    mix_gain, mix_label = resolve_mix_level(mix_level_raw)
+    if mix_gain <= 0.0:
+        print(f"Mix Level is '{mix_label}'; rendering voice-only audio without background music.")
+    elif local_music and os.path.isfile(local_music):
         try:
             music_clip = AudioFileClip(local_music)
-            music_loop = audio_loop(music_clip, duration=duration).volumex(0.12)
-            audio_layers.append(music_loop)
+            music_ducked = build_ducked_music_track(
+                raw_music_clip=music_clip,
+                total_duration=duration,
+                base_gain=mix_gain,
+                word_events=word_timings,
+                voice_duration=voice_clip.duration,
+                duck_ratio=0.45,
+                ramp_sec=0.18,
+            )
+            audio_layers.append(music_ducked)
         except Exception as exc:
             print(f"WARNING: Background music could not be added: {exc}")
 
@@ -1503,7 +1700,7 @@ try:
     else:
         video_clip = base_card_clip.set_audio(final_audio)
 
-    print(f"Rendering {VIDEO_PATH} ({duration:.1f} seconds) with burned-in captions...")
+    print(f"Rendering {VIDEO_PATH} ({duration:.1f} seconds) with burned-in captions & audio ducking...")
     video_clip.write_videofile(
         VIDEO_PATH,
         fps=30,
