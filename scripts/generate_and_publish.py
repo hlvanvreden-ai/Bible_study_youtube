@@ -45,6 +45,24 @@ DISPATCH_ACTION = os.environ.get("DISPATCH_ACTION", "").strip()
 BG_FOLDER_NAME = os.environ.get("BG_FOLDER_NAME", "Bible Study Backgrounds").strip()
 MUSIC_FOLDER_NAME = os.environ.get("MUSIC_FOLDER_NAME", "Bible Study Soundtracks").strip()
 
+# Optional explicit mapping of Sheet Category (Column C) -> YouTube Playlist ID.
+# Can be populated here or via GitHub Secret YOUTUBE_PLAYLIST_MAP_JSON='{"Word Studies": "PL..."}'.
+# Any category not listed here is automatically matched by title against your channel's playlists.
+CATEGORY_PLAYLIST_IDS = {
+    # "word studies": "PLxxxxxxxxxxxxxxxx",
+    # "theology & covenant": "PLxxxxxxxxxxxxxxxx",
+    # "psalms & prayer": "PLxxxxxxxxxxxxxxxx",
+    # "spiritual warfare": "PLxxxxxxxxxxxxxxxx",
+}
+_env_playlist_map = os.environ.get("YOUTUBE_PLAYLIST_MAP_JSON", "").strip()
+if _env_playlist_map:
+    try:
+        for _k, _v in json.loads(_env_playlist_map).items():
+            if str(_k).strip() and str(_v).strip():
+                CATEGORY_PLAYLIST_IDS[str(_k).strip().casefold()] = str(_v).strip()
+    except Exception as _exc:
+        print(f"WARNING: Could not parse YOUTUBE_PLAYLIST_MAP_JSON: {_exc}")
+
 SAST_TZ = timezone(timedelta(hours=2))
 MODEL_NAMES = [
     name.strip()
@@ -124,6 +142,7 @@ def send_review_notification(
     scheduled_sast="",
     social_post="",
     comment_status="",
+    playlist_status="",
     raise_on_missing_secrets=False,
 ):
     """Send an HTML Gmail review alert with clickable video preview and direct Approve/Reject buttons."""
@@ -145,6 +164,7 @@ def send_review_notification(
 
     safe_title = html.escape(study_title)
     safe_sched = html.escape(scheduled_sast or "Next available slot")
+    safe_playlist = html.escape(playlist_status) if playlist_status else ""
     safe_social = html.escape(social_post.strip()).replace("\n", "<br>") if social_post.strip() else ""
     safe_comment_badge = (
         f" &bull; YouTube Comment: {html.escape(comment_status)}"
@@ -152,6 +172,7 @@ def send_review_notification(
         else ""
     )
 
+    plain_playlist_line = f"Playlist: {playlist_status}\n" if playlist_status else ""
     plain_social_section = (
         f"\n4. Suggested Social Post (YouTube Comment: {comment_status or 'Saved in Sheet'}):\n{social_post.strip()}\n"
         if social_post.strip()
@@ -164,11 +185,19 @@ def send_review_notification(
     message["To"] = NOTIFY_EMAIL
     message.set_content(
         f"Your Bible study video '{study_title}' (row {row_idx}) has been uploaded as Unlisted.\n"
-        f"Scheduled Publish (SAST): {scheduled_sast or 'Next available slot'}\n\n"
+        f"Scheduled Publish (SAST): {scheduled_sast or 'Next available slot'}\n"
+        f"{plain_playlist_line}\n"
         f"1. Watch Video on YouTube:\n{youtube_url}\n\n"
         f"2. Approve & Schedule:\n{approve_link}\n\n"
         f"3. Reject:\n{reject_link}\n"
         f"{plain_social_section}"
+    )
+
+    playlist_meta_line = (
+        f'<p style="color:#cbd5e1;font-size:13px;margin:0 0 14px;">'
+        f'<strong>Playlist Routing:</strong> {safe_playlist}</p>'
+        if safe_playlist
+        else ""
     )
 
     thumb_block = (
@@ -202,9 +231,10 @@ def send_review_notification(
         Row {row_idx} &bull; Approval Required
       </div>
       <h2 style="color:#f4ead4;margin:8px 0 10px;font-size:21px;">{safe_title}</h2>
-      <p style="color:#cbd5e1;font-size:14px;margin:0 0 14px;">
+      <p style="color:#cbd5e1;font-size:14px;margin:0 0 8px;">
         <strong>Target Publish (SAST):</strong> {safe_sched}
       </p>
+      {playlist_meta_line}
 
       {thumb_block}
 
@@ -297,6 +327,7 @@ FORMAT_COL = ensure_column("Video Format")
 YOUTUBE_URL_COL = ensure_column("YouTube URL")
 SOCIAL_POST_COL = ensure_column("Social Post")
 COMMENT_STATUS_COL = ensure_column("Comment Status")
+PLAYLIST_STATUS_COL = ensure_column("Playlist Status")
 
 records = sheet.get_all_records()
 drive_service = build("drive", "v3", credentials=sheets_creds)
@@ -320,6 +351,102 @@ def get_youtube_video_details(video_id):
         "privacy_status": str(status.get("privacyStatus", "")).strip().lower(),
         "publish_at": str(status.get("publishAt", "")).strip(),
     }
+
+
+def resolve_playlist_for_category(category_name):
+    """
+    Resolve a Sheet Category (Column C) to (playlist_id, playlist_title).
+    1. Checks explicit CATEGORY_PLAYLIST_IDS map (case-insensitive).
+    2. Falls back to matching existing playlists on the authenticated YouTube channel.
+    """
+    cat_raw = str(category_name or "").strip()
+    if not cat_raw:
+        return None, None
+
+    cat_key = cat_raw.casefold()
+    if cat_key in CATEGORY_PLAYLIST_IDS:
+        return CATEGORY_PLAYLIST_IDS[cat_key], cat_raw
+
+    try:
+        channel_playlists = []
+        page_token = None
+        while True:
+            resp = youtube.playlists().list(
+                part="snippet",
+                mine=True,
+                maxResults=50,
+                pageToken=page_token,
+            ).execute()
+            for item in resp.get("items", []):
+                pl_id = item.get("id", "")
+                pl_title = str(item.get("snippet", {}).get("title", "")).strip()
+                if pl_id and pl_title:
+                    channel_playlists.append((pl_id, pl_title))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+
+        # 1. Exact case-insensitive title match
+        for pl_id, pl_title in channel_playlists:
+            if pl_title.casefold() == cat_key:
+                return pl_id, pl_title
+
+        # 2. Substring match (e.g., Category "Psalms & Prayer" matches playlist "Psalms & Prayer Studies")
+        for pl_id, pl_title in channel_playlists:
+            pl_lower = pl_title.casefold()
+            if cat_key in pl_lower or pl_lower in cat_key:
+                return pl_id, pl_title
+
+        # 3. Primary keyword token match (words >= 4 chars)
+        cat_tokens = {w for w in re.findall(r"[a-z0-9]+", cat_key) if len(w) >= 4}
+        if cat_tokens:
+            for pl_id, pl_title in channel_playlists:
+                pl_tokens = {w for w in re.findall(r"[a-z0-9]+", pl_title.casefold()) if len(w) >= 4}
+                if cat_tokens & pl_tokens:
+                    return pl_id, pl_title
+
+    except Exception as exc:
+        print(f"WARNING: Could not list channel playlists for category '{cat_raw}': {exc}")
+
+    return None, None
+
+
+def assign_video_to_category_playlist(video_id, category_name):
+    """Insert video_id into the YouTube playlist matching category_name and return a status string."""
+    cat_clean = str(category_name or "").strip()
+    if not video_id or not cat_clean:
+        return "Skipped (No Category)"
+
+    playlist_id, playlist_title = resolve_playlist_for_category(cat_clean)
+    if not playlist_id:
+        print(f"No matching YouTube playlist found for category '{cat_clean}'; skipping playlist routing.")
+        return f"Unmatched ({cat_clean})"
+
+    try:
+        youtube.playlistItems().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "playlistId": playlist_id,
+                    "resourceId": {
+                        "kind": "youtube#video",
+                        "videoId": video_id,
+                    },
+                }
+            },
+        ).execute()
+        print(f"Added video {video_id} to YouTube playlist '{playlist_title}' ({playlist_id}).")
+        return f"Added: {playlist_title}"
+    except HttpError as exc:
+        err_str = str(exc)
+        if exc.resp.status == 409 or "playlistContainsDuplicate" in err_str:
+            print(f"Video {video_id} is already in playlist '{playlist_title}'.")
+            return f"Added: {playlist_title}"
+        print(f"WARNING: Failed to add video {video_id} to playlist '{playlist_title}': {err_str[:160]}")
+        return f"Failed: {err_str[:100]}"
+    except Exception as exc:
+        print(f"WARNING: Failed to add video {video_id} to playlist '{playlist_title}': {exc}")
+        return f"Failed: {str(exc)[:100]}"
 
 
 def post_youtube_comment(video_id, comment_text):
@@ -483,6 +610,7 @@ if DISPATCH_ACTION == "send_approval_notifications":
         scheduled_sast = str(value_from_row(row, "Scheduled Date")).strip()
         existing_social_post = str(value_from_row(row, "Social Post")).strip()
         existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
+        existing_playlist_status = str(value_from_row(row, "Playlist Status")).strip()
         print(f"Sending approval notification for row {row_number}: {study_title}")
         send_review_notification(
             row_number,
@@ -491,6 +619,7 @@ if DISPATCH_ACTION == "send_approval_notifications":
             scheduled_sast=scheduled_sast,
             social_post=existing_social_post,
             comment_status=existing_comment_status,
+            playlist_status=existing_playlist_status,
             raise_on_missing_secrets=True,
         )
         sent_count += 1
@@ -508,6 +637,7 @@ for row_number, row in enumerate(records, start=2):
         continue
 
     row_title = str(value_from_row(row, "Title", default="Untitled Study")).strip()
+    row_category = str(value_from_row(row, "Category")).strip()
     video_url = str(value_from_row(row, "YouTube URL")).strip()
     video_id = youtube_video_id(video_url)
     if not video_id:
@@ -534,6 +664,7 @@ for row_number, row in enumerate(records, start=2):
     existing_sched = str(value_from_row(row, "Scheduled Date")).strip()
     existing_social_post = str(value_from_row(row, "Social Post")).strip()
     existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
+    existing_playlist_status = str(value_from_row(row, "Playlist Status")).strip()
 
     # Case A: Video was already manually made Public on YouTube
     if live_info["privacy_status"] == "public":
@@ -553,6 +684,11 @@ for row_number, row in enumerate(records, start=2):
             comment_result = post_youtube_comment(video_id, existing_social_post)
             batch_updates.append(
                 {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
+            )
+        if row_category and not existing_playlist_status.casefold().startswith("added:"):
+            playlist_result = assign_video_to_category_playlist(video_id, row_category)
+            batch_updates.append(
+                {"range": gspread.utils.rowcol_to_a1(row_number, PLAYLIST_STATUS_COL), "values": [[playlist_result]]}
             )
         sheets_call_with_retry(sheet.batch_update, batch_updates)
         print(f"Row {row_number} ('{row_title}') synced as Published.")
@@ -608,6 +744,13 @@ for row_number, row in enumerate(records, start=2):
             {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
         )
 
+    # Route video to its Category playlist if Stage 1 has not already added it
+    if row_category and not existing_playlist_status.casefold().startswith("added:"):
+        playlist_result = assign_video_to_category_playlist(video_id, row_category)
+        batch_updates.append(
+            {"range": gspread.utils.rowcol_to_a1(row_number, PLAYLIST_STATUS_COL), "values": [[playlist_result]]}
+        )
+
     sheets_call_with_retry(sheet.batch_update, batch_updates)
     print(f"Row {row_number} ('{row_title}') successfully updated to {final_status}.")
     sys.exit(0)
@@ -628,6 +771,7 @@ ready_rows.sort(key=lambda item: item[0])
 _, target_row, study = ready_rows[0]
 
 study_title = str(value_from_row(study, "Title", default="Untitled Study")).strip()
+study_category = str(value_from_row(study, "Category")).strip()
 study_scripture = str(value_from_row(study, "Scripture")).strip()
 study_summary = str(value_from_row(study, "Summary")).strip()
 study_details = str(value_from_row(study, "Details")).strip()
@@ -641,7 +785,7 @@ voice_choice = str(value_from_row(study, "Voice Style")).strip()
 music_ref = str(value_from_row(study, "Music Track")).strip()
 background_ref = str(value_from_row(study, "Background Image")).strip()
 
-print(f"Rendering row {target_row}: {study_title} ({video_format}).")
+print(f"Rendering row {target_row}: {study_title} ({video_format} | Category: {study_category or 'General'}).")
 
 local_background = download_drive_asset(
     background_ref, "drive_background", fallback_folder_name=BG_FOLDER_NAME, row_index=target_row
@@ -675,6 +819,7 @@ Requirements:
 - Create a suitable YouTube title and a helpful description.
 
 Study title: {study_title}
+Category: {study_category}
 Scripture: {study_scripture}
 Summary: {study_summary}
 Detailed notes: {study_details}
@@ -1172,7 +1317,7 @@ if not os.path.isfile(VIDEO_PATH) or os.path.getsize(VIDEO_PATH) < 10_000:
     raise RuntimeError("Video render did not produce a valid MP4 file.")
 
 
-# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW, SET THUMBNAIL & POST COMMENT ---
+# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW, THUMBNAIL, PLAYLIST & COMMENT ---
 video_body = {
     "snippet": {
         "title": youtube_title,
@@ -1221,6 +1366,9 @@ if os.path.isfile(THUMBNAIL_PATH):
     except Exception as thumb_err:
         print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
 
+# Route video into its Category YouTube Playlist
+playlist_status = assign_video_to_category_playlist(video_id, study_category)
+
 youtube_url = f"https://www.youtube.com/watch?v={video_id}"
 final_social_post = (
     social_post_body
@@ -1238,10 +1386,13 @@ sheets_call_with_retry(
         {"range": gspread.utils.rowcol_to_a1(target_row, STATUS_COL), "values": [["Pending Review"]]},
         {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
         {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, PLAYLIST_STATUS_COL), "values": [[playlist_status]]},
     ],
 )
 print(f"Uploaded video as Unlisted (Pending Review): {youtube_url}")
-print(f"Saved generated post to Column {SOCIAL_POST_COL} and comment status '{comment_status}' to Column {COMMENT_STATUS_COL} (Row {target_row}).")
+print(
+    f"Row {target_row} updated -> Comment: '{comment_status}' | Playlist: '{playlist_status}'."
+)
 
 try:
     send_review_notification(
@@ -1251,6 +1402,7 @@ try:
         scheduled_sast=study_scheduled_sast,
         social_post=final_social_post,
         comment_status=comment_status,
+        playlist_status=playlist_status,
     )
 except Exception as exc:
     # The video and sheet update have succeeded; don't mark the whole run failed
