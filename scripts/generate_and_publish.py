@@ -1107,7 +1107,7 @@ slides_data = normalize_storyboard_slides(
     subtitle=card_subtitle,
     summary=study_summary,
 )
-print(f"Prepared {len(slides_data)}-slide storyboard for visual transitions & Ken Burns zoom.")
+print(f"Prepared {len(slides_data)}-slide storyboard for smooth Ken Burns transitions.")
 
 slide_narrations = [s["narration"] for s in slides_data if s.get("narration")]
 if len(slide_narrations) == len(slides_data):
@@ -1209,7 +1209,7 @@ VOICE_PATH = "voiceover.mp3"
 word_timings, cleaned_narration_text = asyncio.run(synthesize_voiceover(narration, VOICE_PATH))
 
 
-# --- 7. BUILD MULTI-SLIDE VIDEO CARDS, KEN BURNS ZOOM & CUSTOM YOUTUBE THUMBNAIL ---
+# --- 7. BUILD MULTI-SLIDE VIDEO CARDS, SMOOTH KEN BURNS ZOOM & CUSTOM YOUTUBE THUMBNAIL ---
 PALETTES = {
     "navy_gold": ((20, 30, 48), "#F4EAD4", "#FFFFFF"),
     "forest_cream": ((24, 42, 34), "#E9DFC8", "#F8F9FA"),
@@ -1261,18 +1261,19 @@ def wrap_to_width(draw, text, font, max_width):
     return lines or [""]
 
 
-def render_slide_card_array(
+def render_slide_layers(
     slide_info,
     slide_index,
     total_slides,
     target_w,
     target_h,
     background_path="",
-    zoom_margin_ratio=1.08,
+    zoom_margin_ratio=1.06,
 ):
     """
-    Render a single slide card at (target_w * zoom_margin_ratio, target_h * zoom_margin_ratio)
-    with Pillow so Ken Burns slow zoom uses fast NumPy array slicing (no per-frame PIL resize).
+    Prepare two pre-rendered layers per slide:
+    1. bg_canvas: supersampled background PIL Image (with dark readability overlay) for silky sub-pixel Ken Burns zoom.
+    2. fg_rgba: crisp transparent RGBA overlay containing the border, text, and slide counter so typography never shimmers.
     """
     hi_w = int(round(target_w * zoom_margin_ratio))
     hi_h = int(round(target_h * zoom_margin_ratio))
@@ -1281,28 +1282,27 @@ def render_slide_card_array(
     if background_path and os.path.isfile(background_path):
         try:
             with Image.open(background_path) as source:
-                canvas = ImageOps.fit(source.convert("RGB"), (hi_w, hi_h), method=Image.Resampling.LANCZOS)
+                bg_canvas = ImageOps.fit(source.convert("RGB"), (hi_w, hi_h), method=Image.Resampling.LANCZOS)
             overlay = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 130))
-            canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+            bg_canvas = Image.alpha_composite(bg_canvas.convert("RGBA"), overlay).convert("RGB")
         except Exception as exc:
             print(f"WARNING: Background image could not be used on slide {slide_index + 1}: {exc}")
-            canvas = Image.new("RGB", (hi_w, hi_h), base_color)
+            bg_canvas = Image.new("RGB", (hi_w, hi_h), base_color)
     else:
-        canvas = Image.new("RGB", (hi_w, hi_h), base_color)
+        bg_canvas = Image.new("RGB", (hi_w, hi_h), base_color)
 
-    draw = ImageDraw.Draw(canvas)
-    pad_outer_x = (hi_w - target_w) // 2
-    pad_outer_y = (hi_h - target_h) // 2
-    inner_margin = int(target_w * 0.10)
-    margin_x = pad_outer_x + inner_margin
-    max_text_width = target_w - 2 * inner_margin
+    # Render static foreground typography & border onto transparent RGBA at exact output resolution
+    fg_canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(fg_canvas)
+
+    margin_x = int(target_w * 0.10)
+    max_text_width = target_w - 2 * margin_x
     accent = heading_color
 
-    # Outer frame border positioned inside the visible safe frame
-    frame_inset_x = pad_outer_x + int(target_w * 0.045)
-    frame_inset_y = pad_outer_y + int(target_h * 0.045)
+    frame_inset_x = int(target_w * 0.045)
+    frame_inset_y = int(target_h * 0.045)
     draw.rounded_rectangle(
-        (frame_inset_x, frame_inset_y, hi_w - frame_inset_x, hi_h - frame_inset_y),
+        (frame_inset_x, frame_inset_y, target_w - frame_inset_x, target_h - frame_inset_y),
         radius=max(18, int(target_w * 0.018)),
         outline=accent,
         width=max(2, int(target_w * 0.0025)),
@@ -1329,7 +1329,7 @@ def render_slide_card_array(
     combined_height = title_block_height + int(target_h * 0.042) + subtitle_block_height
 
     # Shift upper content block slightly upward so lower-third burned-in captions never overlap
-    y = pad_outer_y + int((target_h - combined_height) / 2) - int(target_h * 0.055)
+    y = int((target_h - combined_height) / 2) - int(target_h * 0.055)
 
     # Gold accent bar + Kicker label above main slide heading
     bar_height = max(6, int(target_h * 0.007))
@@ -1356,24 +1356,24 @@ def render_slide_card_array(
         draw.text((margin_x, y), line, font=subtitle_font, fill=body_color)
         y += subtitle_line_height
 
-    scripture_y = pad_outer_y + int(target_h * 0.81)
+    scripture_y = int(target_h * 0.81)
     for line in wrap_to_width(draw, scripture_text, scripture_font, max_text_width)[:2]:
         draw.text((margin_x, scripture_y), line, font=scripture_font, fill=heading_color)
         scripture_y += int(scripture_font.size * 1.4)
 
-    footer_y = pad_outer_y + int(target_h * 0.90)
+    footer_y = int(target_h * 0.90)
     footer_left = f"{study_title[:44].upper()}  •  BIBLE STUDY"
     draw.text((margin_x, footer_y), footer_left, font=footer_font, fill=body_color)
 
     if total_slides > 1:
         counter_label = f"{slide_index + 1} / {total_slides}"
         counter_w = draw.textlength(counter_label, font=footer_font)
-        draw.text((hi_w - margin_x - counter_w, footer_y), counter_label, font=footer_font, fill=accent)
+        draw.text((target_w - margin_x - counter_w, footer_y), counter_label, font=footer_font, fill=accent)
 
-    return np.array(canvas, dtype=np.uint8)
+    return bg_canvas, np.array(fg_canvas, dtype=np.uint8)
 
 
-def compute_slide_durations(slides, word_events, total_video_duration, crossfade_sec=0.55):
+def compute_slide_durations(slides, word_events, total_video_duration, crossfade_sec=0.65):
     """
     Align slide durations to spoken narration paragraphs via WordBoundary timings
     (or proportional word counts), adding crossfade overlap so total concatenated
@@ -1422,60 +1422,67 @@ def compute_slide_durations(slides, word_events, total_video_duration, crossfade
     return durations
 
 
-def make_ken_burns_slide_clip(hi_frame, out_w, out_h, slide_duration, zoom_in=True):
+def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_duration):
     """
-    Create a smooth Ken Burns slow-zoom VideoClip from a supersampled (hi_h, hi_w, 3) NumPy frame
-    using fast integer crop windows (zero per-frame PIL resizing overhead).
+    Apply a continuous, unidirectional sub-pixel affine zoom (BILINEAR) to the background
+    while compositing razor-sharp static typography on top—eliminating pixel-step jitter
+    and alternating zoom-in/zoom-out bounce.
     """
-    hi_h, hi_w = hi_frame.shape[:2]
-    max_dx = max(0, hi_w - out_w)
-    max_dy = max(0, hi_h - out_h)
+    hi_w, hi_h = bg_pil_img.size
+    max_dx = max(0.0, float(hi_w - out_w))
+    max_dy = max(0.0, float(hi_h - out_h))
+
+    fg_rgb = fg_rgba_arr[:, :, :3].astype(np.float32)
+    fg_alpha = (fg_rgba_arr[:, :, 3:4].astype(np.float32)) / 255.0
+    inv_alpha = 1.0 - fg_alpha
 
     def make_frame(t):
         progress = float(np.clip(t / max(slide_duration, 0.01), 0.0, 1.0))
-        eased = 0.5 - 0.5 * np.cos(np.pi * progress)
-        if not zoom_in:
-            eased = 1.0 - eased
 
-        crop_w = int(round(hi_w - max_dx * eased))
-        crop_h = int(round(hi_h - max_dy * eased))
-        x0 = (hi_w - crop_w) // 2
-        y0 = (hi_h - crop_h) // 2
-        cropped = hi_frame[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        crop_w = hi_w - max_dx * progress
+        crop_h = hi_h - max_dy * progress
+        x0 = (hi_w - crop_w) * 0.5
+        y0 = (hi_h - crop_h) * 0.5
 
-        if crop_w == out_w and crop_h == out_h:
-            return cropped
+        scale_x = crop_w / float(out_w)
+        scale_y = crop_h / float(out_h)
 
-        y_idx = np.linspace(0, crop_h - 1, out_h).astype(np.int32)
-        x_idx = np.linspace(0, crop_w - 1, out_w).astype(np.int32)
-        return cropped[np.ix_(y_idx, x_idx)]
+        zoomed_bg = bg_pil_img.transform(
+            (out_w, out_h),
+            Image.Transform.AFFINE,
+            (scale_x, 0.0, x0, 0.0, scale_y, y0),
+            resample=Image.Resampling.BILINEAR,
+        )
+        bg_arr = np.asarray(zoomed_bg, dtype=np.float32)
+        blended = bg_arr * inv_alpha + fg_rgb * fg_alpha
+        return np.clip(blended, 0, 255).astype(np.uint8)
 
     return VideoClip(make_frame, duration=slide_duration)
 
 
 def build_animated_slide_clips(slides, out_w, out_h, background_path, word_events, total_duration):
-    """Build timed Ken Burns slides joined by smooth crossfades."""
+    """Build timed smooth sub-pixel Ken Burns slides joined by gentle crossfades."""
     n = len(slides)
-    crossfade_sec = 0.55 if (n > 1 and total_duration > n * 2.5) else 0.0
+    crossfade_sec = 0.65 if (n > 1 and total_duration > n * 2.5) else 0.0
     durations = compute_slide_durations(slides, word_events, total_duration, crossfade_sec=crossfade_sec)
 
     clips = []
     for idx, (slide_info, s_dur) in enumerate(zip(slides, durations)):
-        hi_frame = render_slide_card_array(
+        bg_pil, fg_rgba = render_slide_layers(
             slide_info=slide_info,
             slide_index=idx,
             total_slides=n,
             target_w=out_w,
             target_h=out_h,
             background_path=background_path,
-            zoom_margin_ratio=1.08,
+            zoom_margin_ratio=1.06,
         )
         kb_clip = make_ken_burns_slide_clip(
-            hi_frame=hi_frame,
+            bg_pil_img=bg_pil,
+            fg_rgba_arr=fg_rgba,
             out_w=out_w,
             out_h=out_h,
             slide_duration=s_dur,
-            zoom_in=(idx % 2 == 0),
         )
         if idx > 0 and crossfade_sec > 0:
             kb_clip = kb_clip.crossfadein(crossfade_sec)
@@ -1491,7 +1498,7 @@ def build_animated_slide_clips(slides, out_w, out_h, background_path, word_event
         ).set_duration(total_duration)
 
     print(
-        f"Built {len(clips)} Ken Burns slide(s) with {crossfade_sec:.2f}s crossfades "
+        f"Built {len(clips)} smooth sub-pixel Ken Burns slide(s) with {crossfade_sec:.2f}s crossfades "
         f"(durations: {[round(d, 1) for d in durations]}s)."
     )
     return combined, clips
@@ -1978,7 +1985,7 @@ try:
         video_clip = base_slides_clip.set_audio(final_audio)
 
     print(
-        f"Rendering {VIDEO_PATH} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides, "
+        f"Rendering {VIDEO_PATH} ({duration:.1f}s) with {len(slides_data)} smooth Ken Burns slides, "
         "burned-in captions & audio ducking..."
     )
     video_clip.write_videofile(
