@@ -24,7 +24,14 @@ from google.oauth2.credentials import Credentials as UserCredentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
-from moviepy.editor import AudioFileClip, CompositeAudioClip, CompositeVideoClip, ImageClip
+from moviepy.editor import (
+    AudioFileClip,
+    CompositeAudioClip,
+    CompositeVideoClip,
+    ImageClip,
+    VideoClip,
+    concatenate_videoclips,
+)
 from moviepy.audio.fx.all import audio_loop, audio_fadein, audio_fadeout
 
 
@@ -827,6 +834,7 @@ study_scheduled_sast = str(value_from_row(study, "Scheduled Date")).strip()
 video_format = str(value_from_row(study, "Video Format", default="Devotional")).strip()
 is_short = video_format.casefold() == "short"
 creative_brief = str(value_from_row(study, "Creative Brief")).strip()
+slide_breakdown = str(value_from_row(study, "Slide Breakdown")).strip()
 visual_theme = str(value_from_row(study, "Visual Theme", default="navy_gold")).strip().lower()
 voice_choice = str(value_from_row(study, "Voice Style")).strip()
 music_ref = str(value_from_row(study, "Music Track")).strip()
@@ -845,11 +853,21 @@ local_music = download_drive_asset(
     music_ref, "drive_music", fallback_folder_name=MUSIC_FOLDER_NAME, row_index=target_row
 )
 
-# --- 5. GENERATE THE DEVOTIONAL SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
+# --- 5. GENERATE MULTI-SLIDE STORYBOARD, SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
 client = genai.Client(api_key=GEMINI_API_KEY)
 length_guidance = (
-    "45 to 55 seconds, approximately 115-135 words."
-    if is_short else "3 to 4 minutes, approximately 450-550 words."
+    "45 to 55 seconds, approximately 115-135 words across 2 slides."
+    if is_short else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
+)
+slide_count_guidance = (
+    "2 distinct slides (1: Hook & Anchor Verse, 2: Core Takeaway & Prayer)"
+    if is_short
+    else "4 to 5 distinct slides (1: Title & Hook, 2: Scripture Anchor, 3: Core Teaching / Word Insight, 4: Daily Application, 5: Closing Prayer)"
+)
+slide_breakdown_line = (
+    f"Optional slide breakdown guidance: {slide_breakdown}\n"
+    if slide_breakdown
+    else ""
 )
 
 prompt = f"""
@@ -857,11 +875,15 @@ You are a reverent, Christ-centred Bible teacher creating a {video_format} devot
 Write a cohesive, warm spoken script based only on the Bible study supplied below.
 
 Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
-Target length: {length_guidance}
+{slide_breakdown_line}Target length: {length_guidance}
 
 Requirements:
-- narration must be natural spoken prose only: no stage directions, bullets or Markdown.
-- Structure narration into distinct, well-paced paragraphs separated by a blank line (\\n\\n) between each major teaching point, Scripture reflection, and the closing prayer so the narrator pauses naturally between points.
+- slides must be a JSON array of {slide_count_guidance}. Each slide object must contain:
+  * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
+  * "heading": clear, bold slide title (3 to 8 words)
+  * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
+  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown)
+- Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
 - card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
 - thumbnail_hook must be a bold, high-contrast 3 to 5 word uppercase hook for the YouTube thumbnail (e.g., STOP FEARING THE STORM or GOD'S HIDDEN PROMISE) with no trailing punctuation.
 - social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
@@ -882,7 +904,21 @@ Return only valid JSON:
   "card_subtitle": "Short anchor Scripture or takeaway",
   "thumbnail_hook": "3 TO 5 WORD HOOK",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
-  "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight.\\n\\nParagraph 3 core truth.\\n\\nParagraph 4 practical application.\\n\\nParagraph 5 closing prayer."
+  "slides": [
+    {{
+      "kicker": "TODAY'S FOCUS",
+      "heading": "Slide 1 Heading",
+      "body": "Concise 1-2 sentence takeaway or anchor verse.",
+      "narration": "Paragraph 1 opening hook."
+    }},
+    {{
+      "kicker": "SCRIPTURE ANCHOR",
+      "heading": "Slide 2 Heading",
+      "body": "Anchor Scripture text or key truth.",
+      "narration": "Paragraph 2 Scripture insight."
+    }}
+  ],
+  "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight."
 }}
 """
 
@@ -978,9 +1014,81 @@ def build_fallback_social_post(title, scripture, details_html, summary_text):
     )
 
 
+def normalize_storyboard_slides(raw_slides, full_narration, title, scripture, subtitle, summary):
+    """
+    Validate and normalize Gemini's multi-slide list, falling back gracefully to
+    paragraph-based slides so multi-slide rendering never crashes on malformed JSON.
+    """
+    paragraphs = [
+        re.sub(r"\s+", " ", p).strip()
+        for p in re.split(r"\n\s*\n", str(full_narration or ""))
+        if p.strip()
+    ]
+    if not paragraphs:
+        paragraphs = [str(full_narration or "").strip()]
+
+    cleaned = []
+    if isinstance(raw_slides, list):
+        for idx, item in enumerate(raw_slides[:6]):
+            if not isinstance(item, dict):
+                continue
+            s_kicker = re.sub(r"[*_#`~<>]", "", str(item.get("kicker", "")).strip()).upper()
+            s_heading = re.sub(r"[*_#`~<>]", "", str(item.get("heading", "")).strip())
+            s_body = re.sub(r"[*_#`~<>]", "", str(item.get("body", "")).strip())
+            s_narr = re.sub(r"[*_#`~<>]", "", str(item.get("narration", "")).strip())
+            if not s_heading and not s_body:
+                continue
+            cleaned.append({
+                "kicker": s_kicker or ("TODAY'S FOCUS" if idx == 0 else f"PART {idx + 1}"),
+                "heading": s_heading or title,
+                "body": s_body or subtitle or scripture or summary[:140],
+                "narration": s_narr,
+            })
+
+    if len(cleaned) >= 2:
+        if not cleaned[0]["heading"]:
+            cleaned[0]["heading"] = title
+        return cleaned
+
+    default_kickers = (
+        ["TODAY'S FOCUS", "KEY TRUTH & PRAYER"]
+        if is_short
+        else ["TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TEACHING", "DAILY APPLICATION", "CLOSING PRAYER"]
+    )
+    target_count = min(len(default_kickers), max(2, len(paragraphs)))
+    fallback_slides = []
+    for i in range(target_count):
+        p_text = paragraphs[i] if i < len(paragraphs) else paragraphs[-1]
+        excerpt = textwrap.shorten(p_text, width=135, placeholder="...")
+        if i == 0:
+            h_text = title
+            b_text = subtitle or scripture or excerpt
+        elif i == 1 and scripture:
+            h_text = scripture
+            b_text = excerpt
+        else:
+            h_text = default_kickers[i].title()
+            b_text = excerpt
+        fallback_slides.append({
+            "kicker": default_kickers[i],
+            "heading": h_text,
+            "body": b_text,
+            "narration": p_text,
+        })
+    return fallback_slides
+
+
 script_response = generate_with_fallback(prompt)
 script_data = parse_json_response(script_response.text)
+
+raw_slides_list = script_data.get("slides")
 narration = str(script_data.get("narration", "")).strip()
+if not narration and isinstance(raw_slides_list, list):
+    narration = "\n\n".join(
+        str(s.get("narration", "")).strip()
+        for s in raw_slides_list
+        if isinstance(s, dict) and str(s.get("narration", "")).strip()
+    )
 if not narration:
     raise RuntimeError("Gemini returned no narration; refusing to create a silent video.")
 
@@ -990,6 +1098,20 @@ youtube_description = str(
     or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
 ).strip()
 card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
+
+slides_data = normalize_storyboard_slides(
+    raw_slides=raw_slides_list,
+    full_narration=narration,
+    title=study_title,
+    scripture=study_scripture,
+    subtitle=card_subtitle,
+    summary=study_summary,
+)
+print(f"Prepared {len(slides_data)}-slide storyboard for visual transitions & Ken Burns zoom.")
+
+slide_narrations = [s["narration"] for s in slides_data if s.get("narration")]
+if len(slide_narrations) == len(slides_data):
+    narration = "\n\n".join(slide_narrations)
 
 raw_hook = str(script_data.get("thumbnail_hook") or "").strip().upper().rstrip(".!?:;,")
 if not raw_hook or len(raw_hook.split()) > 6:
@@ -1022,7 +1144,6 @@ VOICE_FALLBACKS = {
 def clean_narration(raw_text):
     """Clean markdown while preserving paragraph boundaries as natural spoken pauses between points."""
     value = re.sub(r"[*_#`~<>]", "", str(raw_text or ""))
-    # Split on double newlines (or single newlines if Gemini used line breaks per point)
     raw_blocks = re.split(r"\n\s*\n", value)
     if len(raw_blocks) == 1:
         raw_blocks = value.splitlines()
@@ -1042,7 +1163,7 @@ def clean_narration(raw_text):
 async def synthesize_voiceover(text, output_path):
     """
     Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
-    (in seconds) so burned-in phrase captions and audio ducking stay tightly synchronized.
+    (in seconds) so burned-in phrase captions, slide transitions, and audio ducking stay synchronized.
     """
     cleaned = clean_narration(text)
     if not cleaned:
@@ -1069,13 +1190,12 @@ async def synthesize_voiceover(text, output_path):
                     elif chunk_type == "WordBoundary":
                         word_text = str(chunk.get("text", "")).strip()
                         if word_text:
-                            # Edge TTS offsets and durations are in 100-nanosecond ticks
                             start_sec = float(chunk.get("offset", 0)) / 10_000_000.0
                             dur_sec = max(float(chunk.get("duration", 0)) / 10_000_000.0, 0.08)
                             word_events.append((start_sec, start_sec + dur_sec, word_text))
 
             if os.path.isfile(output_path) and os.path.getsize(output_path) > 1000:
-                print(f"Captured {len(word_events)} word-boundary events for captions & audio ducking.")
+                print(f"Captured {len(word_events)} word-boundary events for captions, slides & ducking.")
                 return word_events, cleaned
             raise RuntimeError("TTS returned an empty or unusually small audio file.")
         except Exception as exc:
@@ -1089,7 +1209,7 @@ VOICE_PATH = "voiceover.mp3"
 word_timings, cleaned_narration_text = asyncio.run(synthesize_voiceover(narration, VOICE_PATH))
 
 
-# --- 7. BUILD SINGLE-SLIDE VIDEO CARD & CUSTOM YOUTUBE THUMBNAIL ---
+# --- 7. BUILD MULTI-SLIDE VIDEO CARDS, KEN BURNS ZOOM & CUSTOM YOUTUBE THUMBNAIL ---
 PALETTES = {
     "navy_gold": ((20, 30, 48), "#F4EAD4", "#FFFFFF"),
     "forest_cream": ((24, 42, 34), "#E9DFC8", "#F8F9FA"),
@@ -1141,88 +1261,240 @@ def wrap_to_width(draw, text, font, max_width):
     return lines or [""]
 
 
-def make_video_card(output_path, background_path=""):
-    width, height = (1080, 1920) if is_short else (1920, 1080)
+def render_slide_card_array(
+    slide_info,
+    slide_index,
+    total_slides,
+    target_w,
+    target_h,
+    background_path="",
+    zoom_margin_ratio=1.08,
+):
+    """
+    Render a single slide card at (target_w * zoom_margin_ratio, target_h * zoom_margin_ratio)
+    with Pillow so Ken Burns slow zoom uses fast NumPy array slicing (no per-frame PIL resize).
+    """
+    hi_w = int(round(target_w * zoom_margin_ratio))
+    hi_h = int(round(target_h * zoom_margin_ratio))
     base_color = tuple(int(channel) for channel in bg_rgb)
 
-    if background_path:
+    if background_path and os.path.isfile(background_path):
         try:
             with Image.open(background_path) as source:
-                canvas = ImageOps.fit(source.convert("RGB"), (width, height))
-            overlay = Image.new("RGBA", (width, height), (0, 0, 0, 125))
+                canvas = ImageOps.fit(source.convert("RGB"), (hi_w, hi_h), method=Image.Resampling.LANCZOS)
+            overlay = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 130))
             canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
         except Exception as exc:
-            print(f"WARNING: Background image could not be used: {exc}")
-            canvas = Image.new("RGB", (width, height), base_color)
+            print(f"WARNING: Background image could not be used on slide {slide_index + 1}: {exc}")
+            canvas = Image.new("RGB", (hi_w, hi_h), base_color)
     else:
-        canvas = Image.new("RGB", (width, height), base_color)
+        canvas = Image.new("RGB", (hi_w, hi_h), base_color)
 
     draw = ImageDraw.Draw(canvas)
-    margin = int(width * 0.10)
-    max_text_width = width - 2 * margin
+    pad_outer_x = (hi_w - target_w) // 2
+    pad_outer_y = (hi_h - target_h) // 2
+    inner_margin = int(target_w * 0.10)
+    margin_x = pad_outer_x + inner_margin
+    max_text_width = target_w - 2 * inner_margin
     accent = heading_color
 
-    # Outer frame border
+    # Outer frame border positioned inside the visible safe frame
+    frame_inset_x = pad_outer_x + int(target_w * 0.045)
+    frame_inset_y = pad_outer_y + int(target_h * 0.045)
     draw.rounded_rectangle(
-        (
-            int(width * 0.045),
-            int(height * 0.045),
-            int(width * 0.955),
-            int(height * 0.955),
-        ),
-        radius=max(18, int(width * 0.018)),
+        (frame_inset_x, frame_inset_y, hi_w - frame_inset_x, hi_h - frame_inset_y),
+        radius=max(18, int(target_w * 0.018)),
         outline=accent,
-        width=max(2, int(width * 0.0025)),
+        width=max(2, int(target_w * 0.0025)),
     )
 
-    title_font = load_font(int(width * (0.047 if is_short else 0.050)), bold=True)
-    subtitle_font = load_font(int(width * (0.035 if is_short else 0.032)))
-    scripture_font = load_font(int(width * 0.022))
-    footer_font = load_font(int(width * 0.018))
+    kicker_font = load_font(int(target_w * (0.024 if is_short else 0.018)), bold=True)
+    title_font = load_font(int(target_w * (0.046 if is_short else 0.048)), bold=True)
+    subtitle_font = load_font(int(target_w * (0.034 if is_short else 0.031)))
+    scripture_font = load_font(int(target_w * 0.022))
+    footer_font = load_font(int(target_w * 0.018))
 
-    title_lines = wrap_to_width(draw, study_title, title_font, max_text_width)
-    subtitle_lines = wrap_to_width(draw, card_subtitle, subtitle_font, max_text_width)
+    kicker_text = str(slide_info.get("kicker") or "BIBLE STUDY").upper().strip()
+    heading_text = str(slide_info.get("heading") or study_title).strip()
+    body_text = str(slide_info.get("body") or card_subtitle).strip()
     scripture_text = study_scripture or "A Bible Study"
+
+    title_lines = wrap_to_width(draw, heading_text, title_font, max_text_width)[:3]
+    subtitle_lines = wrap_to_width(draw, body_text, subtitle_font, max_text_width)[:4]
 
     title_line_height = int(title_font.size * 1.25)
     subtitle_line_height = int(subtitle_font.size * 1.45)
     title_block_height = title_line_height * len(title_lines)
     subtitle_block_height = subtitle_line_height * len(subtitle_lines)
-    combined_height = title_block_height + int(height * 0.045) + subtitle_block_height
-    # Shift main card block slightly upward so burned-in lower-third captions have clean breathing room
-    y = int((height - combined_height) / 2) - int(height * 0.055)
+    combined_height = title_block_height + int(target_h * 0.042) + subtitle_block_height
 
-    # Place accent bar cleanly above the first line of the title
-    bar_height = max(6, int(height * 0.007))
-    bar_gap = int(height * 0.032)
+    # Shift upper content block slightly upward so lower-third burned-in captions never overlap
+    y = pad_outer_y + int((target_h - combined_height) / 2) - int(target_h * 0.055)
+
+    # Gold accent bar + Kicker label above main slide heading
+    bar_height = max(6, int(target_h * 0.007))
+    bar_gap = int(target_h * 0.034)
+    bar_y = y - bar_gap - bar_height
     draw.rounded_rectangle(
-        (margin, y - bar_gap - bar_height, margin + int(width * 0.12), y - bar_gap),
+        (margin_x, bar_y, margin_x + int(target_w * 0.10), bar_y + bar_height),
         radius=4,
+        fill=accent,
+    )
+    draw.text(
+        (margin_x + int(target_w * 0.12), bar_y - int(kicker_font.size * 0.32)),
+        kicker_text,
+        font=kicker_font,
         fill=accent,
     )
 
     for line in title_lines:
-        draw.text((margin, y), line, font=title_font, fill=heading_color)
+        draw.text((margin_x, y), line, font=title_font, fill=heading_color)
         y += title_line_height
 
-    y += int(height * 0.045)
+    y += int(target_h * 0.042)
     for line in subtitle_lines:
-        draw.text((margin, y), line, font=subtitle_font, fill=body_color)
+        draw.text((margin_x, y), line, font=subtitle_font, fill=body_color)
         y += subtitle_line_height
 
-    scripture_y = int(height * 0.81)
+    scripture_y = pad_outer_y + int(target_h * 0.81)
     for line in wrap_to_width(draw, scripture_text, scripture_font, max_text_width)[:2]:
-        draw.text((margin, scripture_y), line, font=scripture_font, fill=heading_color)
+        draw.text((margin_x, scripture_y), line, font=scripture_font, fill=heading_color)
         scripture_y += int(scripture_font.size * 1.4)
 
-    footer = "BIBLE STUDY  •  DEVOTIONAL"
-    draw.text(
-        (margin, int(height * 0.90)),
-        footer,
-        font=footer_font,
-        fill=body_color,
+    footer_y = pad_outer_y + int(target_h * 0.90)
+    footer_left = f"{study_title[:44].upper()}  •  BIBLE STUDY"
+    draw.text((margin_x, footer_y), footer_left, font=footer_font, fill=body_color)
+
+    if total_slides > 1:
+        counter_label = f"{slide_index + 1} / {total_slides}"
+        counter_w = draw.textlength(counter_label, font=footer_font)
+        draw.text((hi_w - margin_x - counter_w, footer_y), counter_label, font=footer_font, fill=accent)
+
+    return np.array(canvas, dtype=np.uint8)
+
+
+def compute_slide_durations(slides, word_events, total_video_duration, crossfade_sec=0.55):
+    """
+    Align slide durations to spoken narration paragraphs via WordBoundary timings
+    (or proportional word counts), adding crossfade overlap so total concatenated
+    video duration matches total_video_duration.
+    """
+    n = len(slides)
+    if n <= 1:
+        return [total_video_duration]
+
+    word_counts = [max(len(str(s.get("narration") or "").split()), 1) for s in slides]
+    total_words = sum(word_counts)
+
+    boundaries = [0.0]
+    if word_events and len(word_events) >= n * 2:
+        cum_words = 0
+        for idx in range(n - 1):
+            cum_words += word_counts[idx]
+            target_event_idx = min(
+                max(1, int(round((cum_words / total_words) * len(word_events)))),
+                len(word_events) - 1,
+            )
+            best_t = word_events[target_event_idx][0]
+            search_lo = max(1, target_event_idx - 6)
+            search_hi = min(len(word_events) - 1, target_event_idx + 6)
+            best_gap = 0.35
+            for j in range(search_lo, search_hi + 1):
+                gap = word_events[j][0] - word_events[j - 1][1]
+                if gap > best_gap:
+                    best_gap = gap
+                    best_t = word_events[j - 1][1] + (gap * 0.5)
+            boundaries.append(max(boundaries[-1] + 2.5, min(best_t, total_video_duration - 2.5 * (n - idx - 1))))
+    else:
+        cursor = 0.0
+        for idx in range(n - 1):
+            seg = total_video_duration * (word_counts[idx] / total_words)
+            cursor += seg
+            boundaries.append(max(boundaries[-1] + 2.5, min(cursor, total_video_duration - 2.5 * (n - idx - 1))))
+
+    boundaries.append(total_video_duration)
+    raw_durations = [max(boundaries[i + 1] - boundaries[i], 2.5) for i in range(n)]
+
+    target_sum = total_video_duration + crossfade_sec * (n - 1)
+    scale = target_sum / sum(raw_durations)
+    durations = [d * scale for d in raw_durations]
+    durations[-1] += target_sum - sum(durations)
+    return durations
+
+
+def make_ken_burns_slide_clip(hi_frame, out_w, out_h, slide_duration, zoom_in=True):
+    """
+    Create a smooth Ken Burns slow-zoom VideoClip from a supersampled (hi_h, hi_w, 3) NumPy frame
+    using fast integer crop windows (zero per-frame PIL resizing overhead).
+    """
+    hi_h, hi_w = hi_frame.shape[:2]
+    max_dx = max(0, hi_w - out_w)
+    max_dy = max(0, hi_h - out_h)
+
+    def make_frame(t):
+        progress = float(np.clip(t / max(slide_duration, 0.01), 0.0, 1.0))
+        eased = 0.5 - 0.5 * np.cos(np.pi * progress)
+        if not zoom_in:
+            eased = 1.0 - eased
+
+        crop_w = int(round(hi_w - max_dx * eased))
+        crop_h = int(round(hi_h - max_dy * eased))
+        x0 = (hi_w - crop_w) // 2
+        y0 = (hi_h - crop_h) // 2
+        cropped = hi_frame[y0 : y0 + crop_h, x0 : x0 + crop_w]
+
+        if crop_w == out_w and crop_h == out_h:
+            return cropped
+
+        y_idx = np.linspace(0, crop_h - 1, out_h).astype(np.int32)
+        x_idx = np.linspace(0, crop_w - 1, out_w).astype(np.int32)
+        return cropped[np.ix_(y_idx, x_idx)]
+
+    return VideoClip(make_frame, duration=slide_duration)
+
+
+def build_animated_slide_clips(slides, out_w, out_h, background_path, word_events, total_duration):
+    """Build timed Ken Burns slides joined by smooth crossfades."""
+    n = len(slides)
+    crossfade_sec = 0.55 if (n > 1 and total_duration > n * 2.5) else 0.0
+    durations = compute_slide_durations(slides, word_events, total_duration, crossfade_sec=crossfade_sec)
+
+    clips = []
+    for idx, (slide_info, s_dur) in enumerate(zip(slides, durations)):
+        hi_frame = render_slide_card_array(
+            slide_info=slide_info,
+            slide_index=idx,
+            total_slides=n,
+            target_w=out_w,
+            target_h=out_h,
+            background_path=background_path,
+            zoom_margin_ratio=1.08,
+        )
+        kb_clip = make_ken_burns_slide_clip(
+            hi_frame=hi_frame,
+            out_w=out_w,
+            out_h=out_h,
+            slide_duration=s_dur,
+            zoom_in=(idx % 2 == 0),
+        )
+        if idx > 0 and crossfade_sec > 0:
+            kb_clip = kb_clip.crossfadein(crossfade_sec)
+        clips.append(kb_clip)
+
+    if len(clips) == 1:
+        combined = clips[0].set_duration(total_duration)
+    else:
+        combined = concatenate_videoclips(
+            clips,
+            method="compose",
+            padding=-crossfade_sec,
+        ).set_duration(total_duration)
+
+    print(
+        f"Built {len(clips)} Ken Burns slide(s) with {crossfade_sec:.2f}s crossfades "
+        f"(durations: {[round(d, 1) for d in durations]}s)."
     )
-    canvas.save(output_path, format="PNG", optimize=True)
+    return combined, clips
 
 
 def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_path="", theme_name="navy_gold"):
@@ -1639,9 +1911,6 @@ def build_ducked_music_track(
     return ducked_clip
 
 
-CARD_PATH = "video_card.png"
-make_video_card(CARD_PATH, local_background)
-
 THUMBNAIL_PATH = "youtube_thumbnail.jpg"
 make_youtube_thumbnail(
     output_path=THUMBNAIL_PATH,
@@ -1651,12 +1920,13 @@ make_youtube_thumbnail(
     theme_name=visual_theme,
 )
 
-# --- 8. ASSEMBLE VIDEO, BURNED-IN CAPTIONS & DUCKED MULTI-TRACK AUDIO ---
+# --- 8. ASSEMBLE MULTI-SLIDE KEN BURNS VIDEO, CAPTIONS & DUCKED AUDIO ---
 VIDEO_PATH = "bible_study_video.mp4"
 voice_clip = None
 music_clip = None
 final_audio = None
-base_card_clip = None
+base_slides_clip = None
+individual_slide_clips = []
 caption_overlay_clips = []
 video_clip = None
 
@@ -1685,22 +1955,32 @@ try:
             print(f"WARNING: Background music could not be added: {exc}")
 
     final_audio = CompositeAudioClip(audio_layers).set_duration(duration)
-    base_card_img = np.array(Image.open(CARD_PATH).convert("RGB"))
-    card_h, card_w = base_card_img.shape[:2]
-    base_card_clip = ImageClip(base_card_img).set_duration(duration)
+    card_w, card_h = (1080, 1920) if is_short else (1920, 1080)
+
+    base_slides_clip, individual_slide_clips = build_animated_slide_clips(
+        slides=slides_data,
+        out_w=card_w,
+        out_h=card_h,
+        background_path=local_background,
+        word_events=word_timings,
+        total_duration=duration,
+    )
 
     phrase_cues = build_phrase_cues(word_timings, cleaned_narration_text, voice_clip.duration)
     caption_overlay_clips = build_caption_clips(phrase_cues, card_w, card_h)
 
     if caption_overlay_clips:
         video_clip = CompositeVideoClip(
-            [base_card_clip] + caption_overlay_clips,
+            [base_slides_clip] + caption_overlay_clips,
             size=(card_w, card_h),
         ).set_duration(duration).set_audio(final_audio)
     else:
-        video_clip = base_card_clip.set_audio(final_audio)
+        video_clip = base_slides_clip.set_audio(final_audio)
 
-    print(f"Rendering {VIDEO_PATH} ({duration:.1f} seconds) with burned-in captions & audio ducking...")
+    print(
+        f"Rendering {VIDEO_PATH} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides, "
+        "burned-in captions & audio ducking..."
+    )
     video_clip.write_videofile(
         VIDEO_PATH,
         fps=30,
@@ -1718,10 +1998,15 @@ finally:
             c_clip.close()
         except Exception:
             pass
+    for s_clip in individual_slide_clips:
+        try:
+            s_clip.close()
+        except Exception:
+            pass
     if video_clip is not None:
         video_clip.close()
-    if base_card_clip is not None:
-        base_card_clip.close()
+    if base_slides_clip is not None:
+        base_slides_clip.close()
     if final_audio is not None:
         final_audio.close()
     if music_clip is not None:
