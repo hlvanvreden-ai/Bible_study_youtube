@@ -24,7 +24,7 @@ from google.oauth2.credentials import Credentials as UserCredentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
-from moviepy.editor import AudioFileClip, CompositeAudioClip, ImageClip
+from moviepy.editor import AudioFileClip, CompositeAudioClip, CompositeVideoClip, ImageClip
 from moviepy.audio.fx.all import audio_loop
 
 
@@ -434,7 +434,8 @@ def resolve_playlist_for_category(category_name, auto_create=True):
             if new_pl_id:
                 _CHANNEL_PLAYLIST_CACHE.append((new_pl_id, new_title))
                 CATEGORY_PLAYLIST_IDS[cat_key] = new_pl_id
-                print(f"Created Public YouTube playlist '{new_title}' ({new_pl_id}).")
+                print(f"Created Public YouTube playlist '{new_title}' ({new_pl_id}); waiting 4s for indexing...")
+                time.sleep(4)
                 return new_pl_id, new_title
 
     except Exception as exc:
@@ -454,31 +455,44 @@ def assign_video_to_category_playlist(video_id, category_name):
         print(f"Could not resolve or create YouTube playlist for category '{cat_clean}'; skipping playlist routing.")
         return f"Unmatched ({cat_clean})"
 
-    try:
-        youtube.playlistItems().insert(
-            part="snippet",
-            body={
-                "snippet": {
-                    "playlistId": playlist_id,
-                    "resourceId": {
-                        "kind": "youtube#video",
-                        "videoId": video_id,
-                    },
-                }
-            },
-        ).execute()
-        print(f"Added video {video_id} to YouTube playlist '{playlist_title}' ({playlist_id}).")
-        return f"Added: {playlist_title}"
-    except HttpError as exc:
-        err_str = str(exc)
-        if exc.resp.status == 409 or "playlistContainsDuplicate" in err_str:
-            print(f"Video {video_id} is already in playlist '{playlist_title}'.")
+    last_err = ""
+    for attempt in range(1, 4):
+        try:
+            youtube.playlistItems().insert(
+                part="snippet",
+                body={
+                    "snippet": {
+                        "playlistId": playlist_id,
+                        "resourceId": {
+                            "kind": "youtube#video",
+                            "videoId": video_id,
+                        },
+                    }
+                },
+            ).execute()
+            print(f"Added video {video_id} to YouTube playlist '{playlist_title}' ({playlist_id}).")
             return f"Added: {playlist_title}"
-        print(f"WARNING: Failed to add video {video_id} to playlist '{playlist_title}': {err_str[:160]}")
-        return f"Failed: {err_str[:100]}"
-    except Exception as exc:
-        print(f"WARNING: Failed to add video {video_id} to playlist '{playlist_title}': {exc}")
-        return f"Failed: {str(exc)[:100]}"
+        except HttpError as exc:
+            err_str = str(exc)
+            if exc.resp.status == 409 or "playlistContainsDuplicate" in err_str:
+                print(f"Video {video_id} is already in playlist '{playlist_title}'.")
+                return f"Added: {playlist_title}"
+            last_err = err_str
+            if attempt < 3 and exc.resp.status in (404, 500, 503):
+                wait_s = attempt * 4
+                print(f"Playlist not ready yet (attempt {attempt}/3); retrying in {wait_s}s...")
+                time.sleep(wait_s)
+                continue
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < 3:
+                time.sleep(attempt * 4)
+                continue
+            break
+
+    print(f"WARNING: Failed to add video {video_id} to playlist '{playlist_title}': {last_err[:160]}")
+    return f"Failed: {last_err[:100]}"
 
 
 def post_youtube_comment(video_id, comment_text):
@@ -983,7 +997,7 @@ if not social_post_body:
         study_title, study_scripture, study_details, study_summary
     )
 
-# --- 6. SYNTHESIZE VOICEOVER ---
+# --- 6. SYNTHESIZE VOICEOVER & CAPTURE WORD-BOUNDARY TIMINGS ---
 selected_voice = voice_choice or "en-ZA-LukeNeural"
 print(f"Selected Voice Style -> voice='{selected_voice}'")
 
@@ -1021,6 +1035,10 @@ def clean_narration(raw_text):
 
 
 async def synthesize_voiceover(text, output_path):
+    """
+    Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
+    (in seconds) so burned-in phrase captions stay tightly synchronized to speech.
+    """
     cleaned = clean_narration(text)
     if not cleaned:
         raise RuntimeError("Narration was empty after text cleanup.")
@@ -1037,9 +1055,23 @@ async def synthesize_voiceover(text, output_path):
                 voice,
                 rate="-6%",
             )
-            await communicator.save(output_path)
+            word_events = []
+            with open(output_path, "wb") as audio_file:
+                async for chunk in communicator.stream():
+                    chunk_type = chunk.get("type")
+                    if chunk_type == "audio":
+                        audio_file.write(chunk["data"])
+                    elif chunk_type == "WordBoundary":
+                        word_text = str(chunk.get("text", "")).strip()
+                        if word_text:
+                            # Edge TTS offsets and durations are in 100-nanosecond ticks
+                            start_sec = float(chunk.get("offset", 0)) / 10_000_000.0
+                            dur_sec = max(float(chunk.get("duration", 0)) / 10_000_000.0, 0.08)
+                            word_events.append((start_sec, start_sec + dur_sec, word_text))
+
             if os.path.isfile(output_path) and os.path.getsize(output_path) > 1000:
-                return
+                print(f"Captured {len(word_events)} word-boundary events for burned-in captions.")
+                return word_events, cleaned
             raise RuntimeError("TTS returned an empty or unusually small audio file.")
         except Exception as exc:
             print(f"TTS attempt {attempt}/4 failed: {exc}")
@@ -1049,7 +1081,7 @@ async def synthesize_voiceover(text, output_path):
 
 
 VOICE_PATH = "voiceover.mp3"
-asyncio.run(synthesize_voiceover(narration, VOICE_PATH))
+word_timings, cleaned_narration_text = asyncio.run(synthesize_voiceover(narration, VOICE_PATH))
 
 
 # --- 7. BUILD SINGLE-SLIDE VIDEO CARD & CUSTOM YOUTUBE THUMBNAIL ---
@@ -1152,7 +1184,8 @@ def make_video_card(output_path, background_path=""):
     title_block_height = title_line_height * len(title_lines)
     subtitle_block_height = subtitle_line_height * len(subtitle_lines)
     combined_height = title_block_height + int(height * 0.045) + subtitle_block_height
-    y = int((height - combined_height) / 2) - int(height * 0.015)
+    # Shift main card block slightly upward so burned-in lower-third captions have clean breathing room
+    y = int((height - combined_height) / 2) - int(height * 0.055)
 
     # Place accent bar cleanly above the first line of the title
     bar_height = max(6, int(height * 0.007))
@@ -1172,7 +1205,7 @@ def make_video_card(output_path, background_path=""):
         draw.text((margin, y), line, font=subtitle_font, fill=body_color)
         y += subtitle_line_height
 
-    scripture_y = int(height * 0.79)
+    scripture_y = int(height * 0.81)
     for line in wrap_to_width(draw, scripture_text, scripture_font, max_text_width)[:2]:
         draw.text((margin, scripture_y), line, font=scripture_font, fill=heading_color)
         scripture_y += int(scripture_font.size * 1.4)
@@ -1284,6 +1317,142 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
     print(f"Generated 1280x720 YouTube thumbnail ('{hook_text}') -> {output_path}")
 
 
+def build_phrase_cues(word_events, fallback_text, total_audio_duration):
+    """
+    Group WordBoundary events into readable 4-6 word phrase cues (start_sec, end_sec, text).
+    Falls back to proportional word-count segmentation if word_events is empty.
+    """
+    cues = []
+    if word_events:
+        max_words = 5 if is_short else 6
+        buf_words = []
+        buf_start = None
+        last_end = 0.0
+
+        for start_s, end_s, word in word_events:
+            clean_tok = word.strip()
+            if not clean_tok or clean_tok == "...":
+                continue
+
+            # Flush current phrase if there is a natural pause (>0.45s) before the next word
+            if buf_words and (start_s - last_end) > 0.45:
+                cues.append((buf_start, max(last_end + 0.08, buf_start + 0.25), " ".join(buf_words)))
+                buf_words = []
+                buf_start = None
+
+            if buf_start is None:
+                buf_start = start_s
+            buf_words.append(clean_tok)
+            last_end = end_s
+
+            # Flush at sentence punctuation or once max_words is reached
+            if len(buf_words) >= max_words or clean_tok[-1] in ".!?;:":
+                cues.append((buf_start, max(last_end + 0.06, buf_start + 0.25), " ".join(buf_words)))
+                buf_words = []
+                buf_start = None
+
+        if buf_words and buf_start is not None:
+            cues.append((buf_start, max(last_end + 0.12, buf_start + 0.30), " ".join(buf_words)))
+
+    # Fallback proportional timing if Edge TTS did not return WordBoundary chunks
+    if not cues:
+        clean_words = [w for w in fallback_text.replace("...", " ").split() if w]
+        if not clean_words:
+            return []
+        chunk_size = 5 if is_short else 6
+        chunks = [" ".join(clean_words[i:i + chunk_size]) for i in range(0, len(clean_words), chunk_size)]
+        total_w = sum(len(c.split()) for c in chunks)
+        cursor = 0.15
+        usable_dur = max(total_audio_duration - 0.3, 1.0)
+        for chunk in chunks:
+            seg_dur = usable_dur * (len(chunk.split()) / max(total_w, 1))
+            cues.append((cursor, cursor + seg_dur, chunk))
+            cursor += seg_dur
+
+    # Prevent adjacent caption boxes from overlapping in time
+    normalized = []
+    for idx, (s_time, e_time, phrase) in enumerate(cues):
+        s_clamped = max(0.0, s_time)
+        e_clamped = min(total_audio_duration, e_time)
+        if idx + 1 < len(cues):
+            next_s = max(0.0, cues[idx + 1][0])
+            if e_clamped > next_s:
+                e_clamped = next_s
+        if e_clamped - s_clamped >= 0.15:
+            normalized.append((s_clamped, e_clamped, phrase))
+    return normalized
+
+
+def build_caption_clips(cues, video_w, video_h):
+    """Pre-render crisp Pillow RGBA lower-third caption pills and wrap them as timed ImageClips."""
+    if not cues:
+        return []
+
+    font_size = int(video_w * (0.044 if is_short else 0.030))
+    cap_font = load_font(font_size, bold=True)
+    max_box_w = int(video_w * (0.86 if is_short else 0.78))
+    pad_x = int(font_size * 0.85)
+    pad_y = int(font_size * 0.45)
+    line_gap = int(font_size * 0.25)
+
+    # Position safely in lower third: above Shorts UI on 9:16, and above Scripture footer on 16:9
+    center_y = int(video_h * (0.69 if is_short else 0.67))
+    dummy_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+
+    caption_clips = []
+    for start_s, end_s, phrase in cues:
+        lines = wrap_to_width(dummy_draw, phrase, cap_font, max_box_w - 2 * pad_x)[:2]
+        line_metrics = []
+        max_line_w = 0
+        total_h = 0
+        for line in lines:
+            bbox = dummy_draw.textbbox((0, 0), line, font=cap_font)
+            lw = bbox[2] - bbox[0]
+            lh = bbox[3] - bbox[1]
+            line_metrics.append((line, lw, lh, bbox[0], bbox[1]))
+            max_line_w = max(max_line_w, lw)
+            total_h += lh
+
+        if len(lines) > 1:
+            total_h += line_gap * (len(lines) - 1)
+
+        pill_w = max_line_w + 2 * pad_x
+        pill_h = total_h + 2 * pad_y
+        pill_img = Image.new("RGBA", (pill_w, pill_h), (0, 0, 0, 0))
+        p_draw = ImageDraw.Draw(pill_img)
+
+        # Dark translucent pill background with subtle theme accent border
+        p_draw.rounded_rectangle(
+            (0, 0, pill_w - 1, pill_h - 1),
+            radius=max(14, int(font_size * 0.45)),
+            fill=(10, 15, 28, 215),
+            outline=heading_color,
+            width=2,
+        )
+
+        curr_y = pad_y
+        for line, lw, lh, bx, by in line_metrics:
+            text_x = (pill_w - lw) // 2 - bx
+            text_y = curr_y - by
+            p_draw.text((text_x + 2, text_y + 2), line, font=cap_font, fill=(0, 0, 0, 220))
+            p_draw.text((text_x, text_y), line, font=cap_font, fill=body_color)
+            curr_y += lh + line_gap
+
+        pos_x = (video_w - pill_w) // 2
+        pos_y = center_y - (pill_h // 2)
+
+        clip = (
+            ImageClip(np.array(pill_img))
+            .set_start(start_s)
+            .set_duration(end_s - start_s)
+            .set_position((pos_x, pos_y))
+        )
+        caption_clips.append(clip)
+
+    print(f"Prepared {len(caption_clips)} burned-in lower-third caption overlays.")
+    return caption_clips
+
+
 CARD_PATH = "video_card.png"
 make_video_card(CARD_PATH, local_background)
 
@@ -1296,11 +1465,13 @@ make_youtube_thumbnail(
     theme_name=visual_theme,
 )
 
-# --- 8. ASSEMBLE VIDEO AND AUDIO ---
+# --- 8. ASSEMBLE VIDEO, BURNED-IN CAPTIONS & AUDIO ---
 VIDEO_PATH = "bible_study_video.mp4"
 voice_clip = None
 music_clip = None
 final_audio = None
+base_card_clip = None
+caption_overlay_clips = []
 video_clip = None
 
 try:
@@ -1317,13 +1488,22 @@ try:
             print(f"WARNING: Background music could not be added: {exc}")
 
     final_audio = CompositeAudioClip(audio_layers).set_duration(duration)
-    video_clip = (
-        ImageClip(np.array(Image.open(CARD_PATH).convert("RGB")))
-        .set_duration(duration)
-        .set_audio(final_audio)
-    )
+    base_card_img = np.array(Image.open(CARD_PATH).convert("RGB"))
+    card_h, card_w = base_card_img.shape[:2]
+    base_card_clip = ImageClip(base_card_img).set_duration(duration)
 
-    print(f"Rendering {VIDEO_PATH} ({duration:.1f} seconds)...")
+    phrase_cues = build_phrase_cues(word_timings, cleaned_narration_text, voice_clip.duration)
+    caption_overlay_clips = build_caption_clips(phrase_cues, card_w, card_h)
+
+    if caption_overlay_clips:
+        video_clip = CompositeVideoClip(
+            [base_card_clip] + caption_overlay_clips,
+            size=(card_w, card_h),
+        ).set_duration(duration).set_audio(final_audio)
+    else:
+        video_clip = base_card_clip.set_audio(final_audio)
+
+    print(f"Rendering {VIDEO_PATH} ({duration:.1f} seconds) with burned-in captions...")
     video_clip.write_videofile(
         VIDEO_PATH,
         fps=30,
@@ -1336,8 +1516,15 @@ try:
         logger="bar",
     )
 finally:
+    for c_clip in caption_overlay_clips:
+        try:
+            c_clip.close()
+        except Exception:
+            pass
     if video_clip is not None:
         video_clip.close()
+    if base_card_clip is not None:
+        base_card_clip.close()
     if final_audio is not None:
         final_audio.close()
     if music_clip is not None:
