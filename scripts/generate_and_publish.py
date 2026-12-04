@@ -9,6 +9,7 @@ import sys
 import time
 import textwrap
 import smtplib
+import uuid
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 from urllib.parse import urlparse, parse_qs
@@ -341,11 +342,89 @@ SOCIAL_POST_COL = ensure_column("Social Post")
 COMMENT_STATUS_COL = ensure_column("Comment Status")
 PLAYLIST_STATUS_COL = ensure_column("Playlist Status")
 MIX_LEVEL_COL = ensure_column("Mix Level")
+SPINOFF_STATUS_COL = ensure_column("Spinoff Status")
 
 records = sheet.get_all_records()
 drive_service = build("drive", "v3", credentials=sheets_creds)
 yt_creds = UserCredentials.from_authorized_user_info(YOUTUBE_TOKEN_INFO)
 youtube = build("youtube", "v3", credentials=yt_creds)
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+def discover_available_flash_models():
+    discovered = []
+    try:
+        for model in client.models.list():
+            name = getattr(model, "name", "") or ""
+            methods = getattr(model, "supported_actions", None) or getattr(
+                model, "supported_generation_methods", None
+            ) or []
+            if methods and "generateContent" not in methods:
+                continue
+            clean_name = name.removeprefix("models/")
+            if "flash" in clean_name.lower() and "image" not in clean_name.lower() and "audio" not in clean_name.lower():
+                discovered.append(clean_name)
+    except Exception as exc:
+        print(f"Warning: could not list Gemini models dynamically: {exc}")
+    return discovered
+
+
+def generate_with_fallback(prompt_text, max_attempts=10):
+    candidates = list(dict.fromkeys(MODEL_NAMES))
+    last_error = None
+    discovered_checked = False
+    attempt = 0
+
+    while attempt < max_attempts:
+        if not candidates and not discovered_checked:
+            discovered_checked = True
+            discovered = discover_available_flash_models()
+            if discovered:
+                print(f"Discovered available Gemini models: {discovered}")
+                candidates.extend(discovered)
+        if not candidates:
+            break
+
+        model_name = candidates.pop(0)
+        attempt += 1
+        try:
+            print(f"Calling Gemini ({model_name}), attempt {attempt}...")
+            result = client.models.generate_content(
+                model=model_name,
+                contents=prompt_text,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            if not getattr(result, "text", None):
+                raise RuntimeError(f"{model_name} returned an empty response.")
+            return result
+        except Exception as exc:
+            last_error = exc
+            message = str(exc)
+            print(f"Gemini attempt {attempt} ({model_name}) failed: {message}")
+            if "404" in message or "NOT_FOUND" in message:
+                continue
+            if any(code in message for code in (
+                "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
+                "500", "INTERNAL", "502", "BAD_GATEWAY",
+            )):
+                delay = min(5 * (2 ** min(attempt - 1, 4)), 60)
+                print(f"Temporary Gemini error; waiting {delay}s before retry.")
+                time.sleep(delay)
+                candidates.append(model_name)
+                continue
+            raise
+    raise RuntimeError(f"Gemini failed after {attempt} attempts. Last error: {last_error}")
+
+
+def parse_json_response(raw_text):
+    text = str(raw_text or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1]
+        if text.endswith("```"):
+            text = text[:-3].strip()
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+    return json.loads(text)
 
 
 # --- PERSISTENT 1-BASED MEDIA ROTATION STATE (_PipelineState TAB) ---
@@ -595,6 +674,200 @@ def value_from_row(row, *possible_names, default=""):
     return default
 
 
+# --- ENHANCEMENT #5: AUTOMATED SHORTS SPINOFF ("MICRO-SEED") ---
+def _parse_sast_datetime(raw_str):
+    value = str(raw_str or "").strip()
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=SAST_TZ)
+        return parsed.astimezone(SAST_TZ)
+    except ValueError:
+        return None
+
+
+def find_next_afternoon_sast_slot(parent_scheduled_iso, existing_records):
+    """Find the next open 14:00:00+02:00 afternoon slot starting the day after parent_scheduled_iso."""
+    now_sast = datetime.now(SAST_TZ)
+    parent_dt = _parse_sast_datetime(parent_scheduled_iso)
+    base_dt = parent_dt if (parent_dt and parent_dt > now_sast) else now_sast
+
+    candidate = (base_dt + timedelta(days=1)).replace(
+        hour=14, minute=0, second=0, microsecond=0
+    )
+    if candidate <= now_sast + timedelta(minutes=30):
+        candidate = (now_sast + timedelta(days=1)).replace(
+            hour=14, minute=0, second=0, microsecond=0
+        )
+
+    occupied_afternoon_dates = set()
+    for rec in existing_records:
+        existing_dt = _parse_sast_datetime(value_from_row(rec, "Scheduled Date"))
+        if existing_dt and existing_dt.hour >= 12:
+            occupied_afternoon_dates.add(existing_dt.date())
+
+    for _ in range(90):
+        if candidate.date() not in occupied_afternoon_dates:
+            break
+        candidate += timedelta(days=1)
+
+    return candidate.isoformat(timespec="seconds")
+
+
+def build_fallback_micro_seed(title, scripture, summary, details_html, parent_url):
+    """Deterministic fallback Micro-Seed Short if Gemini extraction is unavailable."""
+    plain_details = re.sub(r"<[^>]+>", " ", str(details_html or ""))
+    plain_details = re.sub(r"\s+", " ", html.unescape(plain_details)).strip()
+    first_sentence = (
+        plain_details.split(".")[0].strip() + "."
+        if "." in plain_details and plain_details.split(".")[0].strip()
+        else str(summary or title).strip()
+    )
+    return {
+        "short_title": f"{title} — Key Insight",
+        "short_scripture": scripture,
+        "short_summary": first_sentence[:240],
+        "short_details": (
+            f"<h3>Micro-Seed Insight</h3><p>{html.escape(first_sentence)}</p>"
+            f"<p>{html.escape(str(summary or '').strip())}</p>"
+            f"<p>Watch the full devotional teaching: {html.escape(parent_url)}</p>"
+        ),
+        "creative_brief": (
+            f"45-second Micro-Seed Short distilled from '{title}'. "
+            f"Deliver one sharp, memorable biblical insight or word study and invite viewers "
+            f"to watch the full devotional: {parent_url}"
+        ),
+    }
+
+
+def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtube_url, parent_scheduled_iso):
+    """
+    Enhancement #5: Extract a standalone 45-second Micro-Seed YouTube Short from an
+    approved full Devotional and append it to Sheet1 scheduled for the following afternoon.
+    """
+    parent_format = str(value_from_row(parent_row, "Video Format", default="Devotional")).strip()
+    if "short" in parent_format.casefold():
+        print(f"Row {parent_row_number} is already a Short; skipping Micro-Seed spinoff.")
+        return
+
+    existing_spinoff = str(value_from_row(parent_row, "Spinoff Status")).strip()
+    if existing_spinoff.casefold().startswith("created"):
+        print(f"Row {parent_row_number} already has a Micro-Seed spinoff ({existing_spinoff}); skipping.")
+        return
+
+    parent_id = str(value_from_row(parent_row, "ID")).strip()
+    parent_title = str(value_from_row(parent_row, "Title", default="Untitled Study")).strip()
+    parent_category = str(value_from_row(parent_row, "Category")).strip()
+    parent_scripture = str(value_from_row(parent_row, "Scripture")).strip()
+    parent_summary = str(value_from_row(parent_row, "Summary")).strip()
+    parent_details = str(value_from_row(parent_row, "Details")).strip()
+    parent_theme = str(value_from_row(parent_row, "Visual Theme", default="navy_gold")).strip() or "navy_gold"
+    parent_voice = str(value_from_row(parent_row, "Voice Style")).strip()
+    parent_mix = str(value_from_row(parent_row, "Mix Level", default="Balanced")).strip() or "Balanced"
+
+    # Guard against duplicate Short rows referencing the same parent study or YouTube URL
+    title_needle = parent_title.casefold()
+    for rec in records:
+        rec_fmt = str(value_from_row(rec, "Video Format")).strip().casefold()
+        rec_title = str(value_from_row(rec, "Title")).strip()
+        rec_details = str(value_from_row(rec, "Details")).strip()
+        if "short" in rec_fmt and (
+            (title_needle and title_needle in rec_title.casefold())
+            or (parent_youtube_url and parent_youtube_url in rec_details)
+        ):
+            status_msg = f"Created (existing Short '{rec_title}')"
+            sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, status_msg)
+            print(f"Micro-Seed Short already exists for '{parent_title}'; updated Spinoff Status.")
+            return
+
+    print(f"Enhancement #5: Generating 45-second Micro-Seed Short from Row {parent_row_number} ('{parent_title}')...")
+    micro_prompt = f"""
+You are a reverent, Christ-centred Bible teacher creating a 45-second YouTube Short ("Micro-Seed") spinoff from a full-length devotional.
+Extract the single sharpest 45-second insight, memorable biblical contrast, or Hebrew/Greek word study from the devotional below.
+
+Rules:
+- Stay 100% faithful to the supplied study's theology and Scripture references. Do not invent verses or outside doctrines.
+- Keep it punchy, clear, and gripping for vertical mobile viewers (~115-130 words when spoken).
+- Include a brief closing invitation pointing viewers to the full teaching: {parent_youtube_url}
+
+Parent Title: {parent_title}
+Category: {parent_category}
+Scripture: {parent_scripture}
+Summary: {parent_summary}
+Detailed Notes: {parent_details}
+
+Return only valid JSON:
+{{
+  "short_title": "Punchy, curiosity-sparking Short title (under 65 chars)",
+  "short_scripture": "Primary anchor verse reference",
+  "short_summary": "1-2 sentence core insight for the Short",
+  "short_details": "<h3>Micro-Seed Focus</h3><p>Concise teaching notes and key Greek/Hebrew insight for the 45-second Short, ending with a reference to the full devotional: {parent_youtube_url}</p>",
+  "creative_brief": "45-second Micro-Seed Short: open with an immediate hook, unpack the sharpest insight/word study, and invite viewers to watch the full study at {parent_youtube_url}"
+}}
+"""
+    try:
+        micro_resp = generate_with_fallback(micro_prompt, max_attempts=4)
+        micro_data = parse_json_response(micro_resp.text)
+    except Exception as exc:
+        print(f"WARNING: Gemini Micro-Seed extraction failed ({exc}); using deterministic fallback.")
+        micro_data = None
+
+    if not isinstance(micro_data, dict) or not micro_data.get("short_details"):
+        micro_data = build_fallback_micro_seed(
+            parent_title, parent_scripture, parent_summary, parent_details, parent_youtube_url
+        )
+
+    short_title = str(micro_data.get("short_title") or f"{parent_title} — Key Insight").strip()
+    if "(short)" not in short_title.casefold():
+        short_title = f"{short_title} (Short)"
+    short_scripture = str(micro_data.get("short_scripture") or parent_scripture).strip() or parent_scripture
+    short_summary = str(micro_data.get("short_summary") or parent_summary).strip() or parent_summary
+    short_details = str(micro_data.get("short_details") or "").strip()
+    if parent_youtube_url and parent_youtube_url not in short_details:
+        short_details += f"\n<p>Watch the full devotional teaching: {html.escape(parent_youtube_url)}</p>"
+    short_brief = str(micro_data.get("creative_brief") or "").strip()
+
+    next_afternoon_iso = find_next_afternoon_sast_slot(parent_scheduled_iso, records)
+
+    # Map dynamically to the exact headers in Sheet1 (with standard A-P fallbacks)
+    id_col = find_column("ID") or 1
+    title_col = find_column("Title") or 2
+    cat_col = find_column("Category") or 3
+    scrip_col = find_column("Scripture") or 4
+    sum_col = find_column("Summary") or 5
+    det_col = find_column("Details") or 6
+    brief_col = find_column("Creative Brief") or 11
+    theme_col = find_column("Visual Theme") or 13
+    voice_col = find_column("Voice Style") or 14
+
+    row_width = max(len(headers), SPINOFF_STATUS_COL)
+    new_row = [""] * row_width
+    new_row[id_col - 1] = str(uuid.uuid4())
+    new_row[title_col - 1] = short_title
+    new_row[cat_col - 1] = parent_category
+    new_row[scrip_col - 1] = short_scripture
+    new_row[sum_col - 1] = short_summary
+    new_row[det_col - 1] = short_details
+    new_row[STATUS_COL - 1] = "Ready"
+    new_row[SCHEDULE_COL - 1] = next_afternoon_iso
+    new_row[FORMAT_COL - 1] = "Short"
+    new_row[brief_col - 1] = short_brief
+    new_row[theme_col - 1] = parent_theme
+    new_row[voice_col - 1] = parent_voice
+    new_row[MIX_LEVEL_COL - 1] = parent_mix
+    parent_tag = parent_id[:8] if parent_id else f"row-{parent_row_number}"
+    new_row[SPINOFF_STATUS_COL - 1] = f"Micro-Seed from Row {parent_row_number} ({parent_tag})"
+
+    # Leave MUSIC_TRACK_COL and BG_IMAGE_COL blank so Stage 1 rotates fresh Drive assets via _PipelineState
+    new_row_number = len(records) + 2
+    sheets_call_with_retry(sheet.append_row, new_row, value_input_option="USER_ENTERED")
+    spinoff_note = f"Created Short (Row {new_row_number} @ {next_afternoon_iso})"
+    sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, spinoff_note)
+    print(f"Enhancement #5 complete: Queued '{short_title}' on Row {new_row_number} for {next_afternoon_iso}.")
+
+
 def get_next_rotated_drive_asset(folder_name, state_key, asset_kind="image"):
     """
     Find all matching media files currently in `folder_name` (All_BG / All_MUSIC),
@@ -802,6 +1075,7 @@ for row_number, row in enumerate(records, start=2):
     existing_social_post = str(value_from_row(row, "Social Post")).strip()
     existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
     existing_playlist_status = str(value_from_row(row, "Playlist Status")).strip()
+    canonical_yt_url = video_url or f"https://www.youtube.com/watch?v={video_id}"
 
     # Case A: Video was already manually made Public on YouTube
     if live_info["privacy_status"] == "public":
@@ -829,6 +1103,17 @@ for row_number, row in enumerate(records, start=2):
             )
         sheets_call_with_retry(sheet.batch_update, batch_updates)
         print(f"Row {row_number} ('{row_title}') synced as Published.")
+
+        try:
+            create_shorts_spinoff_micro_seed(
+                parent_row_number=row_number,
+                parent_row=row,
+                parent_youtube_url=canonical_yt_url,
+                parent_scheduled_iso=published_sast,
+            )
+        except Exception as spinoff_err:
+            print(f"WARNING: Row {row_number} synced as Published, but Micro-Seed Shorts spinoff failed: {spinoff_err}")
+
         sys.exit(0)
 
     # Case B: Video is still Unlisted or Private -> Schedule it via publishAt
@@ -888,6 +1173,17 @@ for row_number, row in enumerate(records, start=2):
 
     sheets_call_with_retry(sheet.batch_update, batch_updates)
     print(f"Row {row_number} ('{row_title}') successfully updated to {final_status}.")
+
+    try:
+        create_shorts_spinoff_micro_seed(
+            parent_row_number=row_number,
+            parent_row=row,
+            parent_youtube_url=canonical_yt_url,
+            parent_scheduled_iso=final_date,
+        )
+    except Exception as spinoff_err:
+        print(f"WARNING: Row {row_number} scheduled, but Micro-Seed Shorts spinoff failed: {spinoff_err}")
+
     sys.exit(0)
 
 
@@ -943,7 +1239,6 @@ local_music, used_music_file_id = download_drive_asset(
 )
 
 # --- 5. GENERATE MULTI-SLIDE STORYBOARD, SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
-client = genai.Client(api_key=GEMINI_API_KEY)
 length_guidance = (
     "45 to 55 seconds, approximately 115-135 words across 2 slides."
     if is_short else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
@@ -1010,82 +1305,6 @@ Return only valid JSON:
   "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight."
 }}
 """
-
-
-def discover_available_flash_models():
-    discovered = []
-    try:
-        for model in client.models.list():
-            name = getattr(model, "name", "") or ""
-            methods = getattr(model, "supported_actions", None) or getattr(
-                model, "supported_generation_methods", None
-            ) or []
-            if methods and "generateContent" not in methods:
-                continue
-            clean_name = name.removeprefix("models/")
-            if "flash" in clean_name.lower() and "image" not in clean_name.lower() and "audio" not in clean_name.lower():
-                discovered.append(clean_name)
-    except Exception as exc:
-        print(f"Warning: could not list Gemini models dynamically: {exc}")
-    return discovered
-
-
-def generate_with_fallback(prompt_text):
-    candidates = list(dict.fromkeys(MODEL_NAMES))
-    last_error = None
-    discovered_checked = False
-    attempt = 0
-
-    while attempt < 10:
-        if not candidates and not discovered_checked:
-            discovered_checked = True
-            discovered = discover_available_flash_models()
-            if discovered:
-                print(f"Discovered available Gemini models: {discovered}")
-                candidates.extend(discovered)
-        if not candidates:
-            break
-
-        model_name = candidates.pop(0)
-        attempt += 1
-        try:
-            print(f"Calling Gemini ({model_name}), attempt {attempt}...")
-            result = client.models.generate_content(
-                model=model_name,
-                contents=prompt_text,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
-            if not getattr(result, "text", None):
-                raise RuntimeError(f"{model_name} returned an empty response.")
-            return result
-        except Exception as exc:
-            last_error = exc
-            message = str(exc)
-            print(f"Gemini attempt {attempt} ({model_name}) failed: {message}")
-            if "404" in message or "NOT_FOUND" in message:
-                continue
-            if any(code in message for code in (
-                "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
-                "500", "INTERNAL", "502", "BAD_GATEWAY",
-            )):
-                delay = min(5 * (2 ** min(attempt - 1, 4)), 60)
-                print(f"Temporary Gemini error; waiting {delay}s before retry.")
-                time.sleep(delay)
-                candidates.append(model_name)
-                continue
-            raise
-    raise RuntimeError(f"Gemini failed after {attempt} attempts. Last error: {last_error}")
-
-
-def parse_json_response(raw_text):
-    text = str(raw_text or "").strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1]
-        if text.endswith("```"):
-            text = text[:-3].strip()
-        if text.lower().startswith("json"):
-            text = text[4:].strip()
-    return json.loads(text)
 
 
 def build_fallback_social_post(title, scripture, details_html, summary_text):
