@@ -668,7 +668,7 @@ def download_drive_asset(
 ):
     """
     Download a Drive asset:
-    - If `file_ref` is 'none', return ''.
+    - If `file_ref` is 'none', return ('', '').
     - If `fallback_folder_name` + `state_key` are provided and `file_ref` is blank, 'auto',
       or a text description, rotate dynamically using `LAST_BG_INDEX` / `LAST_MUSIC_INDEX`.
     - Otherwise, if `file_ref` is a specific Drive URL, File ID, or exact filename, download that file.
@@ -1357,22 +1357,32 @@ def render_slide_layers(
     target_w,
     target_h,
     background_path="",
-    zoom_margin_ratio=1.06,
+    zoom_margin_ratio=1.18,
 ):
     """
     Prepare two pre-rendered layers per slide:
-    1. bg_canvas: supersampled background PIL Image (with dark readability overlay) for silky sub-pixel Ken Burns zoom.
-    2. fg_rgba: crisp transparent RGBA overlay containing the border, text, and slide counter so typography never shimmers.
+    1. bg_canvas: 118% supersampled background PIL Image with per-slide atmospheric tinting
+       for clearly visible sub-pixel Ken Burns zoom & pan.
+    2. fg_rgba: crisp static transparent RGBA overlay for the gold border, text, and slide counter.
     """
     hi_w = int(round(target_w * zoom_margin_ratio))
     hi_h = int(round(target_h * zoom_margin_ratio))
     base_color = tuple(int(channel) for channel in bg_rgb)
 
+    tint_overlays = [
+        (10, 16, 30, 118),   # Slide 1 (Hook): cool sanctuary slate
+        (24, 18, 10, 112),   # Slide 2 (Scripture): warm golden-amber tint
+        (12, 22, 28, 118),   # Slide 3 (Teaching): deep teal-navy tint
+        (20, 14, 24, 115),   # Slide 4 (Application): rich twilight tint
+        (8, 12, 22, 128),    # Slide 5 (Closing Prayer): deep contemplative shadow
+    ]
+    overlay_rgba = tint_overlays[slide_index % len(tint_overlays)]
+
     if background_path and os.path.isfile(background_path):
         try:
             with Image.open(background_path) as source:
                 bg_canvas = ImageOps.fit(source.convert("RGB"), (hi_w, hi_h), method=Image.Resampling.LANCZOS)
-            overlay = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 130))
+            overlay = Image.new("RGBA", (hi_w, hi_h), overlay_rgba)
             bg_canvas = Image.alpha_composite(bg_canvas.convert("RGBA"), overlay).convert("RGB")
         except Exception as exc:
             print(f"WARNING: Background image could not be used on slide {slide_index + 1}: {exc}")
@@ -1459,7 +1469,7 @@ def render_slide_layers(
     return bg_canvas, np.array(fg_canvas, dtype=np.uint8)
 
 
-def compute_slide_durations(slides, word_events, total_video_duration, crossfade_sec=0.65):
+def compute_slide_durations(slides, word_events, total_video_duration, crossfade_sec=0.75):
     """
     Align slide durations to spoken narration paragraphs via WordBoundary timings
     (or proportional word counts), adding crossfade overlap so total concatenated
@@ -1508,15 +1518,23 @@ def compute_slide_durations(slides, word_events, total_video_duration, crossfade
     return durations
 
 
-def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_duration):
+def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_duration, slide_index=0):
     """
-    Apply a continuous, unidirectional sub-pixel affine zoom (BILINEAR) to the background
-    while compositing razor-sharp static typography on top—eliminating pixel-step jitter
-    and alternating zoom-in/zoom-out bounce.
+    Apply a clearly visible 18% sub-pixel Ken Burns zoom + gentle directional pan (BILINEAR)
+    to the background while keeping foreground text and borders completely locked.
     """
     hi_w, hi_h = bg_pil_img.size
     max_dx = max(0.0, float(hi_w - out_w))
     max_dy = max(0.0, float(hi_h - out_h))
+
+    pan_patterns = [
+        (0.20, 0.30),  # Drift toward top-left
+        (0.80, 0.35),  # Drift toward top-right
+        (0.30, 0.70),  # Drift toward bottom-left
+        (0.75, 0.65),  # Drift toward bottom-right
+        (0.50, 0.25),  # Drift upward toward center
+    ]
+    anchor_x, anchor_y = pan_patterns[slide_index % len(pan_patterns)]
 
     fg_rgb = fg_rgba_arr[:, :, :3].astype(np.float32)
     fg_alpha = (fg_rgba_arr[:, :, 3:4].astype(np.float32)) / 255.0
@@ -1527,8 +1545,11 @@ def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_durat
 
         crop_w = hi_w - max_dx * progress
         crop_h = hi_h - max_dy * progress
-        x0 = (hi_w - crop_w) * 0.5
-        y0 = (hi_h - crop_h) * 0.5
+        slack_x = hi_w - crop_w
+        slack_y = hi_h - crop_h
+
+        x0 = slack_x * anchor_x
+        y0 = slack_y * anchor_y
 
         scale_x = crop_w / float(out_w)
         scale_y = crop_h / float(out_h)
@@ -1549,7 +1570,7 @@ def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_durat
 def build_animated_slide_clips(slides, out_w, out_h, background_path, word_events, total_duration):
     """Build timed smooth sub-pixel Ken Burns slides joined by gentle crossfades."""
     n = len(slides)
-    crossfade_sec = 0.65 if (n > 1 and total_duration > n * 2.5) else 0.0
+    crossfade_sec = 0.75 if (n > 1 and total_duration > n * 2.5) else 0.0
     durations = compute_slide_durations(slides, word_events, total_duration, crossfade_sec=crossfade_sec)
 
     clips = []
@@ -1561,7 +1582,7 @@ def build_animated_slide_clips(slides, out_w, out_h, background_path, word_event
             target_w=out_w,
             target_h=out_h,
             background_path=background_path,
-            zoom_margin_ratio=1.06,
+            zoom_margin_ratio=1.18,
         )
         kb_clip = make_ken_burns_slide_clip(
             bg_pil_img=bg_pil,
@@ -1569,6 +1590,7 @@ def build_animated_slide_clips(slides, out_w, out_h, background_path, word_event
             out_w=out_w,
             out_h=out_h,
             slide_duration=s_dur,
+            slide_index=idx,
         )
         if idx > 0 and crossfade_sec > 0:
             kb_clip = kb_clip.crossfadein(crossfade_sec)
@@ -1584,7 +1606,7 @@ def build_animated_slide_clips(slides, out_w, out_h, background_path, word_event
         ).set_duration(total_duration)
 
     print(
-        f"Built {len(clips)} smooth sub-pixel Ken Burns slide(s) with {crossfade_sec:.2f}s crossfades "
+        f"Built {len(clips)} Ken Burns slide(s) (18% zoom+pan) with {crossfade_sec:.2f}s crossfades "
         f"(durations: {[round(d, 1) for d in durations]}s)."
     )
     return combined, clips
@@ -2053,7 +2075,7 @@ try:
         video_clip = base_slides_clip.set_audio(final_audio)
 
     print(
-        f"Rendering {VIDEO_PATH} ({duration:.1f}s) with {len(slides_data)} smooth Ken Burns slides, "
+        f"Rendering {VIDEO_PATH} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides (18% zoom+pan), "
         "burned-in captions & audio ducking..."
     )
     video_clip.write_videofile(
