@@ -286,7 +286,8 @@ sheets_creds = ServiceAccountCredentials.from_service_account_info(
     SERVICE_ACCOUNT_INFO, scopes=SHEETS_SCOPES
 )
 gc = gspread.authorize(sheets_creds)
-sheet = gc.open("Bible study list").sheet1
+spreadsheet = gc.open("Bible study list")
+sheet = spreadsheet.sheet1
 
 
 def sheets_call_with_retry(fn, *args, **kwargs):
@@ -334,6 +335,8 @@ STATUS_COL = ensure_column("Video Status")
 SCHEDULE_COL = ensure_column("Scheduled Date")
 FORMAT_COL = ensure_column("Video Format")
 YOUTUBE_URL_COL = ensure_column("YouTube URL")
+MUSIC_TRACK_COL = ensure_column("Music Track")
+BG_IMAGE_COL = ensure_column("Background Image")
 SOCIAL_POST_COL = ensure_column("Social Post")
 COMMENT_STATUS_COL = ensure_column("Comment Status")
 PLAYLIST_STATUS_COL = ensure_column("Playlist Status")
@@ -343,6 +346,53 @@ records = sheet.get_all_records()
 drive_service = build("drive", "v3", credentials=sheets_creds)
 yt_creds = UserCredentials.from_authorized_user_info(YOUTUBE_TOKEN_INFO)
 youtube = build("youtube", "v3", credentials=yt_creds)
+
+
+# --- PERSISTENT 1-BASED MEDIA ROTATION STATE (_PipelineState TAB) ---
+def get_or_create_state_sheet():
+    """Return (or create) the '_PipelineState' tab storing persistent 1-based media indices."""
+    try:
+        return spreadsheet.worksheet("_PipelineState")
+    except gspread.WorksheetNotFound:
+        ws = sheets_call_with_retry(spreadsheet.add_worksheet, title="_PipelineState", rows=20, cols=4)
+        sheets_call_with_retry(
+            ws.update,
+            "A1:C3",
+            [
+                ["Key", "Value", "Updated (SAST)"],
+                ["LAST_BG_INDEX", "0", datetime.now(SAST_TZ).isoformat(timespec="seconds")],
+                ["LAST_MUSIC_INDEX", "0", datetime.now(SAST_TZ).isoformat(timespec="seconds")],
+            ],
+        )
+        print("Created '_PipelineState' worksheet for persistent media rotation counters.")
+        return ws
+
+
+def read_state_index(state_ws, key_name):
+    """Read integer counter (0 means none used yet; 1..N are 1-based indices) from _PipelineState."""
+    rows = sheets_call_with_retry(state_ws.get_all_values)
+    for row in rows[1:]:
+        if row and str(row[0]).strip() == key_name:
+            try:
+                return int(str(row[1]).strip())
+            except ValueError:
+                return 0
+    return 0
+
+
+def write_state_index(state_ws, key_name, new_value):
+    """Update integer counter in _PipelineState."""
+    rows = sheets_call_with_retry(state_ws.get_all_values)
+    now_sast = datetime.now(SAST_TZ).isoformat(timespec="seconds")
+    for idx, row in enumerate(rows[1:], start=2):
+        if row and str(row[0]).strip() == key_name:
+            sheets_call_with_retry(
+                state_ws.update,
+                f"B{idx}:C{idx}",
+                [[str(new_value), now_sast]],
+            )
+            return
+    sheets_call_with_retry(state_ws.append_row, [key_name, str(new_value), now_sast])
 
 
 def get_youtube_video_details(video_id):
@@ -402,18 +452,15 @@ def resolve_playlist_for_category(category_name, auto_create=True):
                     break
             _CHANNEL_PLAYLIST_CACHE = channel_playlists
 
-        # 1. Exact case-insensitive title match
         for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
             if pl_title.casefold() == cat_key:
                 return pl_id, pl_title
 
-        # 2. Substring match (e.g., Category "Psalms & Prayer" matches playlist "Psalms & Prayer Studies")
         for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
             pl_lower = pl_title.casefold()
             if cat_key in pl_lower or pl_lower in cat_key:
                 return pl_id, pl_title
 
-        # 3. Primary keyword token match (words >= 4 chars)
         cat_tokens = {w for w in re.findall(r"[a-z0-9]+", cat_key) if len(w) >= 4}
         if cat_tokens:
             for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
@@ -421,7 +468,6 @@ def resolve_playlist_for_category(category_name, auto_create=True):
                 if cat_tokens & pl_tokens:
                     return pl_id, pl_title
 
-        # 4. Automatically create a new Public playlist if none matched
         if auto_create:
             new_title = cat_raw[:150]
             print(f"Creating new Public YouTube playlist '{new_title}' for category '{cat_raw}'...")
@@ -549,8 +595,13 @@ def value_from_row(row, *possible_names, default=""):
     return default
 
 
-def get_fallback_drive_asset(folder_name, row_index, asset_kind="image"):
-    """Find a Drive folder by name and cycle sequentially across ALL matching media files."""
+def get_next_rotated_drive_asset(folder_name, state_key, asset_kind="image"):
+    """
+    Find all matching media files currently in `folder_name` (All_BG / All_MUSIC),
+    read `state_key` (LAST_BG_INDEX / LAST_MUSIC_INDEX) from `_PipelineState`,
+    increment by 1, wrap back to 1 if > total count, persist the updated index,
+    and return `(file_id, file_name)`.
+    """
     if not folder_name:
         return None, None
     try:
@@ -566,11 +617,15 @@ def get_fallback_drive_asset(folder_name, row_index, asset_kind="image"):
             .get("files", [])
         )
         if not folders:
-            print(f"WARNING: Fallback Drive folder '{folder_name}' not found.")
+            print(f"WARNING: Drive folder '{folder_name}' not found.")
             return None, None
 
         folder_id = folders[0]["id"]
-        mime_filter = "mimeType contains 'audio/'" if asset_kind == "audio" else "mimeType contains 'image/'"
+        mime_filter = (
+            "mimeType contains 'audio/'"
+            if asset_kind == "audio"
+            else "mimeType contains 'image/'"
+        )
         q_files = (
             f"'{folder_id}' in parents and "
             f"{mime_filter} and trashed = false"
@@ -581,52 +636,66 @@ def get_fallback_drive_asset(folder_name, row_index, asset_kind="image"):
             .execute()
             .get("files", [])
         )
-        if not files:
-            print(f"WARNING: Fallback Drive folder '{folder_name}' has no {asset_kind} files.")
+        total_count = len(files)
+        if total_count == 0:
+            print(f"WARNING: Drive folder '{folder_name}' contains 0 {asset_kind} files.")
             return None, None
 
-        # Count already-rendered videos so sequential runs advance 0, 1, 2, ... without skipping even/odd rows
-        rendered_statuses = {"pending review", "review", "approved", "scheduled", "published"}
-        rendered_count = sum(
-            1
-            for r in records
-            if str(value_from_row(r, "Video Status")).strip().casefold() in rendered_statuses
-        )
-        pick_idx = rendered_count % len(files)
-        chosen = files[pick_idx]
+        state_ws = get_or_create_state_sheet()
+        last_idx = read_state_index(state_ws, state_key)
+        next_idx = last_idx + 1
+        if next_idx < 1 or next_idx > total_count:
+            next_idx = 1
+
+        chosen = files[next_idx - 1]
+        write_state_index(state_ws, state_key, next_idx)
         print(
-            f"Selected rotating {asset_kind} [{pick_idx + 1}/{len(files)}] from '{folder_name}': "
-            f"{chosen['name']} ({chosen['id']})."
+            f"Rotated '{folder_name}': {state_key} {last_idx} -> {next_idx} of {total_count} "
+            f"('{chosen['name']}', id={chosen['id']})."
         )
         return chosen["id"], chosen["name"]
     except Exception as exc:
-        print(f"WARNING: Could not list fallback Drive folder '{folder_name}': {exc}")
+        print(f"WARNING: Could not rotate Drive folder '{folder_name}': {exc}")
         return None, None
 
 
-def download_drive_asset(file_ref, out_prefix, fallback_folder_name="", row_index=0):
-    """Download a Drive ID, share URL, exact filename, or rotate from fallback_folder_name."""
+def download_drive_asset(
+    file_ref,
+    out_prefix,
+    fallback_folder_name="",
+    state_key="",
+    asset_kind="image",
+):
+    """
+    Download a Drive asset:
+    - If `file_ref` is 'none', return ''.
+    - If `fallback_folder_name` + `state_key` are provided and `file_ref` is blank, 'auto',
+      or a text description, rotate dynamically using `LAST_BG_INDEX` / `LAST_MUSIC_INDEX`.
+    - Otherwise, if `file_ref` is a specific Drive URL, File ID, or exact filename, download that file.
+    """
     value = str(file_ref or "").strip()
     if value.casefold() == "none":
-        return ""
+        return "", ""
     if value and os.path.isfile(value):
-        return value
+        return value, value
 
     file_id = None
     original_name = "asset.bin"
-    match = re.search(r"/d/([A-Za-z0-9_-]{20,})", value) or re.search(
-        r"[?&]id=([A-Za-z0-9_-]{20,})", value
-    )
-    if match:
-        file_id = match.group(1)
-    elif re.fullmatch(r"[A-Za-z0-9_-]{25,}", value):
-        file_id = value
+
+    if value.casefold() != "auto":
+        match = re.search(r"/d/([A-Za-z0-9_-]{20,})", value) or re.search(
+            r"[?&]id=([A-Za-z0-9_-]{20,})", value
+        )
+        if match:
+            file_id = match.group(1)
+        elif re.fullmatch(r"[A-Za-z0-9_-]{25,}", value):
+            file_id = value
 
     try:
         if file_id:
             metadata = drive_service.files().get(fileId=file_id, fields="name").execute()
             original_name = metadata.get("name", "asset.bin")
-        elif value:
+        elif value and value.casefold() != "auto":
             escaped_name = value.replace("\\", "\\\\").replace("'", "\\'")
             result = drive_service.files().list(
                 q=f"name = '{escaped_name}' and trashed = false",
@@ -638,15 +707,18 @@ def download_drive_asset(file_ref, out_prefix, fallback_folder_name="", row_inde
                 file_id = matches[0]["id"]
                 original_name = matches[0]["name"]
 
-        # If cell was blank or contained a descriptive creative prompt instead of a Drive file,
-        # automatically rotate through the designated Google Drive library folder.
-        if not file_id and fallback_folder_name:
-            if value:
-                print(f"Drive asset '{value[:60]}...' is a text prompt; rotating from '{fallback_folder_name}'.")
-            file_id, original_name = get_fallback_drive_asset(fallback_folder_name, row_index)
+        # Rotate across the full Drive folder whenever blank, 'auto', or a creative text prompt
+        if not file_id and fallback_folder_name and state_key:
+            if value and value.casefold() != "auto":
+                print(f"Drive asset '{value[:60]}' is a text prompt; rotating from '{fallback_folder_name}'.")
+            file_id, original_name = get_next_rotated_drive_asset(
+                fallback_folder_name,
+                state_key=state_key,
+                asset_kind=asset_kind,
+            )
 
         if not file_id:
-            return ""
+            return "", ""
 
         extension = os.path.splitext(original_name)[1] or ".bin"
         local_path = f"{out_prefix}{extension}"
@@ -656,11 +728,11 @@ def download_drive_asset(file_ref, out_prefix, fallback_folder_name="", row_inde
             complete = False
             while not complete:
                 _, complete = downloader.next_chunk()
-        print(f"Downloaded Drive asset '{original_name}' to {local_path}.")
-        return local_path
+        print(f"Downloaded Drive asset '{original_name}' ({file_id}) to {local_path}.")
+        return local_path, file_id
     except Exception as exc:
         print(f"WARNING: Could not download Drive asset '{value}': {exc}")
-        return ""
+        return "", ""
 
 
 # --- 2b. NOTIFICATION-ONLY DISPATCH FOR ROWS IN PENDING REVIEW ---
@@ -710,7 +782,6 @@ for row_number, row in enumerate(records, start=2):
         print(f"Row {row_number} ('{row_title}') is Approved but has no valid YouTube URL; skipping.")
         continue
 
-    # Verify the corresponding YouTube video exists and check its live visibility first
     live_info = get_youtube_video_details(video_id)
     if live_info is None:
         print(f"WARNING: Row {row_number} ('{row_title}') references video {video_id}, which was not found on YouTube.")
@@ -803,14 +874,12 @@ for row_number, row in enumerate(records, start=2):
         {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [[final_status]]},
     ]
 
-    # Retry posting the YouTube comment if Stage 1 did not post it yet
     if existing_social_post and existing_comment_status.casefold() != "posted":
         comment_result = post_youtube_comment(video_id, existing_social_post)
         batch_updates.append(
             {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
         )
 
-    # Route video to its Category playlist if Stage 1 has not already added it
     if row_category and not existing_playlist_status.casefold().startswith("added:"):
         playlist_result = assign_video_to_category_playlist(video_id, row_category)
         batch_updates.append(
@@ -858,11 +927,19 @@ print(
     f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'})."
 )
 
-local_background = download_drive_asset(
-    background_ref, "drive_background", fallback_folder_name=BG_FOLDER_NAME, row_index=target_row
+local_background, used_bg_file_id = download_drive_asset(
+    background_ref,
+    "drive_background",
+    fallback_folder_name=BG_FOLDER_NAME,
+    state_key="LAST_BG_INDEX",
+    asset_kind="image",
 )
-local_music = download_drive_asset(
-    music_ref, "drive_music", fallback_folder_name=MUSIC_FOLDER_NAME, row_index=target_row
+local_music, used_music_file_id = download_drive_asset(
+    music_ref,
+    "drive_music",
+    fallback_folder_name=MUSIC_FOLDER_NAME,
+    state_key="LAST_MUSIC_INDEX",
+    asset_kind="audio",
 )
 
 # --- 5. GENERATE MULTI-SLIDE STORYBOARD, SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
@@ -1303,7 +1380,6 @@ def render_slide_layers(
     else:
         bg_canvas = Image.new("RGB", (hi_w, hi_h), base_color)
 
-    # Render static foreground typography & border onto transparent RGBA at exact output resolution
     fg_canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(fg_canvas)
 
@@ -1340,10 +1416,8 @@ def render_slide_layers(
     subtitle_block_height = subtitle_line_height * len(subtitle_lines)
     combined_height = title_block_height + int(target_h * 0.042) + subtitle_block_height
 
-    # Shift upper content block slightly upward so lower-third burned-in captions never overlap
     y = int((target_h - combined_height) / 2) - int(target_h * 0.055)
 
-    # Gold accent bar + Kicker label above main slide heading
     bar_height = max(6, int(target_h * 0.007))
     bar_gap = int(target_h * 0.034)
     bar_y = y - bar_gap - bar_height
@@ -1526,7 +1600,6 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
     t_bg_rgb, t_heading_color, t_body_color = PALETTES.get(theme_name, PALETTES["navy_gold"])
     base_color = tuple(int(c) for c in t_bg_rgb)
 
-    # 1. Load & fit background image (or fallback to palette color)
     if background_path and os.path.isfile(background_path):
         try:
             with Image.open(background_path) as source:
@@ -1537,7 +1610,6 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
     else:
         canvas = Image.new("RGB", (width, height), base_color)
 
-    # 2. Apply dark cinematic radial vignette so bright text pops on mobile screens
     y_grid, x_grid = np.ogrid[:height, :width]
     center_x, center_y = width / 2.0, height / 2.0
     dist = np.sqrt(((x_grid - center_x) / (width * 0.55)) ** 2 + ((y_grid - center_y) / (height * 0.55)) ** 2)
@@ -1550,7 +1622,6 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
 
     draw = ImageDraw.Draw(canvas)
 
-    # 3. Subtle outer border frame matching video card branding
     draw.rounded_rectangle(
         (24, 24, width - 24, height - 24),
         radius=20,
@@ -1558,7 +1629,6 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
         width=4,
     )
 
-    # 4. Top Scripture Reference Pill Badge
     badge_text = (scripture_text or "BIBLE STUDY").upper().strip()
     if len(badge_text) > 34:
         badge_text = badge_text[:31].rsplit(" ", 1)[0] + "..."
@@ -1582,7 +1652,6 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
         anchor="mm",
     )
 
-    # 5. Center 3-5 Word High-Contrast Hook with Drop Shadow
     hook_font = load_font(96, bold=True)
     max_hook_width = int(width * 0.84)
     hook_lines = wrap_to_width(draw, hook_text, hook_font, max_hook_width)[:3]
@@ -1601,7 +1670,6 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
         draw.text((width // 2, line_y), line, font=hook_font, fill=t_body_color, anchor="mm")
         start_y += line_height
 
-    # 6. Bottom Gold Accent Bar
     bar_w = 180
     draw.rounded_rectangle(
         ((width - bar_w) // 2, height - 86, (width + bar_w) // 2, height - 78),
@@ -1630,7 +1698,6 @@ def build_phrase_cues(word_events, fallback_text, total_audio_duration):
             if not clean_tok or clean_tok == "...":
                 continue
 
-            # Flush current phrase if there is a natural pause (>0.45s) before the next word
             if buf_words and (start_s - last_end) > 0.45:
                 cues.append((buf_start, max(last_end + 0.08, buf_start + 0.25), " ".join(buf_words)))
                 buf_words = []
@@ -1641,7 +1708,6 @@ def build_phrase_cues(word_events, fallback_text, total_audio_duration):
             buf_words.append(clean_tok)
             last_end = end_s
 
-            # Flush at sentence punctuation or once max_words is reached
             if len(buf_words) >= max_words or clean_tok[-1] in ".!?;:":
                 cues.append((buf_start, max(last_end + 0.06, buf_start + 0.25), " ".join(buf_words)))
                 buf_words = []
@@ -1650,7 +1716,6 @@ def build_phrase_cues(word_events, fallback_text, total_audio_duration):
         if buf_words and buf_start is not None:
             cues.append((buf_start, max(last_end + 0.12, buf_start + 0.30), " ".join(buf_words)))
 
-    # Fallback proportional timing if Edge TTS did not return WordBoundary chunks
     if not cues:
         clean_words = [w for w in fallback_text.replace("...", " ").split() if w]
         if not clean_words:
@@ -1665,7 +1730,6 @@ def build_phrase_cues(word_events, fallback_text, total_audio_duration):
             cues.append((cursor, cursor + seg_dur, chunk))
             cursor += seg_dur
 
-    # Prevent adjacent caption boxes from overlapping in time
     normalized = []
     for idx, (s_time, e_time, phrase) in enumerate(cues):
         s_clamped = max(0.0, s_time)
@@ -1691,7 +1755,6 @@ def build_caption_clips(cues, video_w, video_h):
     pad_y = int(font_size * 0.45)
     line_gap = int(font_size * 0.25)
 
-    # Position safely in lower third: above Shorts UI on 9:16, and above Scripture footer on 16:9
     center_y = int(video_h * (0.69 if is_short else 0.67))
     dummy_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
 
@@ -1717,7 +1780,6 @@ def build_caption_clips(cues, video_w, video_h):
         pill_img = Image.new("RGBA", (pill_w, pill_h), (0, 0, 0, 0))
         p_draw = ImageDraw.Draw(pill_img)
 
-        # Dark translucent pill background with subtle theme accent border
         p_draw.rounded_rectangle(
             (0, 0, pill_w - 1, pill_h - 1),
             radius=max(14, int(font_size * 0.45)),
@@ -1805,7 +1867,6 @@ def normalize_audio_clip_rms(clip, target_dbfs=-18.0):
         if peak < 1e-6:
             return clip
 
-        # Measure active RMS (ignoring near-silent intro/outro tails below 5% of peak)
         active = mono[abs_mono > (peak * 0.05)]
         rms = float(np.sqrt(np.mean(np.square(active if len(active) > 0 else mono))))
         if rms < 1e-6:
@@ -1813,7 +1874,6 @@ def normalize_audio_clip_rms(clip, target_dbfs=-18.0):
 
         target_linear_rms = 10.0 ** (target_dbfs / 20.0)
         gain = target_linear_rms / rms
-        # Cap gain so quiet tracks don't clip above -1 dBFS (0.891)
         max_safe_gain = 0.891 / peak
         applied_gain = min(gain, max_safe_gain)
         current_dbfs = 20.0 * np.log10(rms)
@@ -1891,25 +1951,21 @@ def build_ducked_music_track(
 
         env = np.full(times.shape, base_gain, dtype=np.float64)
         for sp_start, sp_end in speech_spans:
-            # Smooth linear ramp-down before speech starts and ramp-up after speech ends
             r_in_start = sp_start - ramp_sec
             r_out_end = sp_end + ramp_sec
             if times[-1] < r_in_start or times[0] > r_out_end:
                 continue
 
-            # Fade down into speech
             in_mask = (times >= r_in_start) & (times < sp_start)
             if np.any(in_mask):
                 alpha = (times[in_mask] - r_in_start) / max(ramp_sec, 1e-4)
                 local_gain = base_gain + alpha * (ducked_gain - base_gain)
                 env[in_mask] = np.minimum(env[in_mask], local_gain)
 
-            # Active speech hold
             hold_mask = (times >= sp_start) & (times <= sp_end)
             if np.any(hold_mask):
                 env[hold_mask] = np.minimum(env[hold_mask], ducked_gain)
 
-            # Fade up after speech
             out_mask = (times > sp_end) & (times <= r_out_end)
             if np.any(out_mask):
                 alpha = (times[out_mask] - sp_end) / max(ramp_sec, 1e-4)
@@ -2073,7 +2129,6 @@ video_id = upload_response.get("id") if upload_response else None
 if not video_id:
     raise RuntimeError(f"YouTube upload returned no video ID: {upload_response}")
 
-# Upload custom 1280x720 thumbnail
 if os.path.isfile(THUMBNAIL_PATH):
     try:
         if is_short:
@@ -2086,7 +2141,6 @@ if os.path.isfile(THUMBNAIL_PATH):
     except Exception as thumb_err:
         print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
 
-# Route video into its Category YouTube Playlist (auto-creating a Public playlist if none exists)
 playlist_status = assign_video_to_category_playlist(video_id, study_category)
 
 youtube_url = f"https://www.youtube.com/watch?v={video_id}"
@@ -2096,19 +2150,25 @@ final_social_post = (
     else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
 )
 
-# Post the thought-provoking post directly as a YouTube comment
 comment_status = post_youtube_comment(video_id, social_post_body)
 
-sheets_call_with_retry(
-    sheet.batch_update,
-    [
-        {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
-        {"range": gspread.utils.rowcol_to_a1(target_row, STATUS_COL), "values": [["Pending Review"]]},
-        {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
-        {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
-        {"range": gspread.utils.rowcol_to_a1(target_row, PLAYLIST_STATUS_COL), "values": [[playlist_status]]},
-    ],
-)
+sheet_updates = [
+    {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
+    {"range": gspread.utils.rowcol_to_a1(target_row, STATUS_COL), "values": [["Pending Review"]]},
+    {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
+    {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
+    {"range": gspread.utils.rowcol_to_a1(target_row, PLAYLIST_STATUS_COL), "values": [[playlist_status]]},
+]
+if used_music_file_id:
+    sheet_updates.append(
+        {"range": gspread.utils.rowcol_to_a1(target_row, MUSIC_TRACK_COL), "values": [[used_music_file_id]]}
+    )
+if used_bg_file_id:
+    sheet_updates.append(
+        {"range": gspread.utils.rowcol_to_a1(target_row, BG_IMAGE_COL), "values": [[used_bg_file_id]]}
+    )
+
+sheets_call_with_retry(sheet.batch_update, sheet_updates)
 print(f"Uploaded video as Unlisted (Pending Review): {youtube_url}")
 print(
     f"Row {target_row} updated -> Comment: '{comment_status}' | Playlist: '{playlist_status}'."
@@ -2125,8 +2185,6 @@ try:
         playlist_status=playlist_status,
     )
 except Exception as exc:
-    # The video and sheet update have succeeded; don't mark the whole run failed
-    # solely because the optional email notification could not be delivered.
     print(f"WARNING: Video uploaded, but review email failed: {exc}")
 
 print(f"Completed successfully for spreadsheet row {target_row}.")
