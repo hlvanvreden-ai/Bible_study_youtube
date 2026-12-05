@@ -168,11 +168,16 @@ def send_review_notification(
     social_post="",
     comment_status="",
     playlist_status="",
+    is_short_video=False,
+    parent_study_url="",
+    parent_study_title="",
     raise_on_missing_secrets=False,
 ):
-    """Send an HTML Gmail review alert with clickable video preview and direct Approve/Reject buttons."""
+    """Send an HTML Gmail review alert with clickable video preview, Studio Related-Video helper for Shorts, and Approve/Reject buttons."""
     video_id = youtube_video_id(youtube_url)
     thumb_url = f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg" if video_id else ""
+    studio_edit_url = f"https://studio.youtube.com/video/{video_id}/edit" if video_id else ""
+    parent_vid = youtube_video_id(parent_study_url) if parent_study_url else ""
     base_url = REVIEW_WEBAPP_URL.rstrip("?")
     separator = "&" if "?" in base_url else "?"
     approve_link = f"{base_url}{separator}row={row_idx}&action=approve" if base_url else youtube_url
@@ -198,6 +203,34 @@ def send_review_notification(
     )
 
     plain_playlist_line = f"Playlist: {playlist_status}\n" if playlist_status else ""
+    plain_related_section = ""
+    related_video_block = ""
+    if is_short_video and parent_study_url and studio_edit_url:
+        display_parent = parent_study_title or "Full Bible Study"
+        safe_parent_title = html.escape(display_parent)
+        safe_parent_id = html.escape(parent_vid or parent_study_url)
+        plain_related_section = (
+            f"\nShorts Related Video Button (YouTube Studio — API not yet supported):\n"
+            f"Open Short in Studio: {studio_edit_url}\n"
+            f"Select Related video: {display_parent} ({parent_vid or parent_study_url})\n"
+        )
+        related_video_block = f"""
+        <div style="margin-top:18px;background:#172554;border:1px solid #3b82f6;border-radius:10px;padding:14px;">
+          <div style="font-size:11px;color:#93c5fd;font-weight:bold;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;">
+            🔗 Shorts Player Related Video Button (1-Click Setup)
+          </div>
+          <p style="color:#e2e8f0;font-size:13px;line-height:1.5;margin:0 0 10px;">
+            YouTube disables clickable links in Shorts descriptions. Attach the clickable player button to:<br>
+            <strong style="color:#fef08a;">{safe_parent_title}</strong>
+            <span style="color:#94a3b8;font-size:12px;"> (ID: {safe_parent_id})</span>
+          </p>
+          <a href="{studio_edit_url}" target="_blank"
+             style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;padding:10px 14px;border-radius:8px;font-weight:bold;font-size:13px;">
+            Open Short in YouTube Studio &rarr; Set Related Video
+          </a>
+        </div>
+        """
+
     plain_social_section = (
         f"\n4. Suggested Social Post (YouTube Comment: {comment_status or 'Saved in Sheet'}):\n{social_post.strip()}\n"
         if social_post.strip()
@@ -215,6 +248,7 @@ def send_review_notification(
         f"1. Watch Video on YouTube:\n{youtube_url}\n\n"
         f"2. Approve & Schedule:\n{approve_link}\n\n"
         f"3. Reject:\n{reject_link}\n"
+        f"{plain_related_section}"
         f"{plain_social_section}"
     )
 
@@ -280,6 +314,7 @@ def send_review_notification(
         </tr>
       </table>
 
+      {related_video_block}
       {social_block}
     </div>
     """
@@ -505,6 +540,26 @@ def get_youtube_video_details(video_id):
         "privacy_status": str(status.get("privacyStatus", "")).strip().lower(),
         "publish_at": str(status.get("publishAt", "")).strip(),
     }
+
+
+def find_parent_study_title(parent_url):
+    """Resolve a parent devotional's title from Sheet1 (or YouTube fallback) for Related Video guidance."""
+    parent_vid = youtube_video_id(parent_url)
+    if not parent_vid:
+        return ""
+    for rec in records:
+        rec_vid = youtube_video_id(value_from_row(rec, "YouTube URL"))
+        if rec_vid and rec_vid == parent_vid:
+            title = str(value_from_row(rec, "Title")).strip()
+            if title:
+                return title
+    try:
+        info = get_youtube_video_details(parent_vid)
+        if info and info.get("yt_title"):
+            return info["yt_title"]
+    except Exception:
+        pass
+    return ""
 
 
 def resolve_playlist_for_category(category_name, auto_create=True):
@@ -752,7 +807,7 @@ def build_fallback_micro_seed(title, scripture, summary, details_html, parent_ur
         "creative_brief": (
             f"45-second Micro-Seed Short distilled from '{title}'. "
             f"Deliver one sharp, memorable biblical insight or word study and invite viewers "
-            f"to watch the full devotional: {parent_url}"
+            f"to tap the related video link below for the full devotional: {parent_url}"
         ),
     }
 
@@ -805,7 +860,7 @@ Extract the single sharpest 45-second insight, memorable biblical contrast, or H
 Rules:
 - Stay 100% faithful to the supplied study's theology and Scripture references. Do not invent verses or outside doctrines.
 - Keep it punchy, clear, and gripping for vertical mobile viewers (~115-130 words when spoken).
-- Include a brief closing invitation pointing viewers to the full teaching: {parent_youtube_url}
+- Include a brief closing invitation pointing viewers to tap the related video link below for the full teaching: {parent_youtube_url}
 
 Parent Title: {parent_title}
 Category: {parent_category}
@@ -819,7 +874,7 @@ Return only valid JSON:
   "short_scripture": "Primary anchor verse reference",
   "short_summary": "1-2 sentence core insight for the Short",
   "short_details": "<h3>Micro-Seed Focus</h3><p>Concise teaching notes and key Greek/Hebrew insight for the 45-second Short, ending with a reference to the full devotional: {parent_youtube_url}</p>",
-  "creative_brief": "45-second Micro-Seed Short: open with an immediate hook, unpack the sharpest insight/word study, and invite viewers to watch the full study at {parent_youtube_url}"
+  "creative_brief": "45-second Micro-Seed Short: open with an immediate hook, unpack the sharpest insight/word study, and invite viewers to tap the related video link below for the full study ({parent_youtube_url})"
 }}
 """
     try:
@@ -1037,6 +1092,17 @@ if DISPATCH_ACTION == "send_approval_notifications":
         existing_social_post = str(value_from_row(row, "Social Post")).strip()
         existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
         existing_playlist_status = str(value_from_row(row, "Playlist Status")).strip()
+        row_is_short = str(value_from_row(row, "Video Format")).strip().casefold() == "short"
+        row_parent_url = (
+            extract_first_youtube_url(
+                value_from_row(row, "Details"),
+                value_from_row(row, "Creative Brief"),
+            )
+            if row_is_short
+            else ""
+        )
+        row_parent_title = find_parent_study_title(row_parent_url) if row_parent_url else ""
+
         print(f"Sending approval notification for row {row_number}: {study_title}")
         send_review_notification(
             row_number,
@@ -1046,6 +1112,9 @@ if DISPATCH_ACTION == "send_approval_notifications":
             social_post=existing_social_post,
             comment_status=existing_comment_status,
             playlist_status=existing_playlist_status,
+            is_short_video=row_is_short,
+            parent_study_url=row_parent_url,
+            parent_study_title=row_parent_title,
             raise_on_missing_secrets=True,
         )
         sent_count += 1
@@ -1254,6 +1323,9 @@ local_music, used_music_file_id = download_drive_asset(
 )
 
 # --- 5. GENERATE MULTI-SLIDE STORYBOARD, SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
+parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
+parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
+
 length_guidance = (
     "45 to 55 seconds, approximately 115-135 words across 2 slides."
     if is_short else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
@@ -1266,6 +1338,13 @@ slide_count_guidance = (
 slide_breakdown_line = (
     f"Optional slide breakdown guidance: {slide_breakdown}\n"
     if slide_breakdown
+    else ""
+)
+short_related_cta_line = (
+    "- Because this Short links to a full devotional via the YouTube Shorts Related Video button, "
+    "end the final slide's narration with a brief, natural invitation to tap the related video link below "
+    "to watch the full study (never read a raw URL aloud or tell viewers to click a description link).\n"
+    if (is_short and parent_study_url)
     else ""
 )
 
@@ -1282,7 +1361,7 @@ Requirements:
   * "heading": clear, bold slide title (3 to 8 words)
   * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
   * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown)
-- Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
+{short_related_cta_line}- Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
 - card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
 - thumbnail_hook must be a bold, high-contrast 3 to 5 word uppercase hook for the YouTube thumbnail (e.g., STOP FEARING THE STORM or GOD'S HIDDEN PROMISE) with no trailing punctuation.
 - social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
@@ -1420,7 +1499,6 @@ youtube_description = str(
     script_data.get("youtube_description")
     or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
 ).strip()
-parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
 if is_short and parent_study_url and parent_study_url not in youtube_description:
     youtube_description = f"{youtube_description}\n\nWatch the full study: {parent_study_url}"
 card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
@@ -2459,6 +2537,9 @@ try:
         social_post=final_social_post,
         comment_status=comment_status,
         playlist_status=playlist_status,
+        is_short_video=is_short,
+        parent_study_url=parent_study_url,
+        parent_study_title=parent_study_title,
     )
 except Exception as exc:
     print(f"WARNING: Video uploaded, but review email failed: {exc}")
