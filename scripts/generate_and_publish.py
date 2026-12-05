@@ -145,6 +145,21 @@ def youtube_video_id(url):
     return ""
 
 
+def extract_first_youtube_url(*texts):
+    """Find the first YouTube URL embedded in Details or Creative Brief (for Micro-Seed Shorts)."""
+    pattern = re.compile(
+        r"https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?[^\s\"'<>]+|shorts/[A-Za-z0-9_-]{11})|youtu\.be/[A-Za-z0-9_-]{11})"
+    )
+    for text in texts:
+        match = pattern.search(str(text or ""))
+        if match:
+            candidate = match.group(0).rstrip(".,;:!?)]}")
+            vid = youtube_video_id(candidate)
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+    return ""
+
+
 def send_review_notification(
     row_idx,
     study_title,
@@ -1405,6 +1420,9 @@ youtube_description = str(
     script_data.get("youtube_description")
     or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
 ).strip()
+parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
+if is_short and parent_study_url and parent_study_url not in youtube_description:
+    youtube_description = f"{youtube_description}\n\nWatch the full study: {parent_study_url}"
 card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
 
 slides_data = normalize_storyboard_slides(
@@ -2385,13 +2403,30 @@ if os.path.isfile(THUMBNAIL_PATH):
 playlist_status = assign_video_to_category_playlist(video_id, study_category)
 
 youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-final_social_post = (
-    social_post_body
-    if youtube_url in social_post_body
-    else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
-)
 
-comment_status = post_youtube_comment(video_id, social_post_body)
+if is_short and parent_study_url and parent_study_url != youtube_url:
+    final_social_post = (
+        social_post_body
+        if parent_study_url in social_post_body
+        else f"{social_post_body}\n\nWatch the full study: {parent_study_url}"
+    )
+    comment_body = final_social_post
+elif is_short:
+    final_social_post = (
+        social_post_body
+        if youtube_url in social_post_body
+        else f"{social_post_body}\n\nWatch this Short: {youtube_url}"
+    )
+    comment_body = social_post_body
+else:
+    final_social_post = (
+        social_post_body
+        if youtube_url in social_post_body
+        else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
+    )
+    comment_body = social_post_body
+
+comment_status = post_youtube_comment(video_id, comment_body)
 
 sheet_updates = [
     {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
