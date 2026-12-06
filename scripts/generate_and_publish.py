@@ -790,18 +790,19 @@ def build_fallback_micro_seed(title, scripture, summary, details_html, parent_ur
 
 def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtube_url, parent_scheduled_iso):
     """
-    Enhancement #5: Extract a standalone 45-second Micro-Seed YouTube Short from an
-    approved full Devotional and append it to Sheet1 queued for the following afternoon.
+    Enhancement #5: Extract a standalone 45-second Micro-Seed YouTube Short from a
+    full Devotional, append it to Sheet1 queued for the following afternoon, and
+    return (new_row_number, new_row_dict) so Stage 1 can immediately render it.
     """
     parent_format = str(value_from_row(parent_row, "Video Format", default="Devotional")).strip()
     if "short" in parent_format.casefold():
         print(f"Row {parent_row_number} is already a Short; skipping Micro-Seed spinoff.")
-        return
+        return None, None
 
     existing_spinoff = str(value_from_row(parent_row, "Spinoff Status")).strip()
     if existing_spinoff.casefold().startswith("created"):
         print(f"Row {parent_row_number} already has a Micro-Seed spinoff ({existing_spinoff}); skipping.")
-        return
+        return None, None
 
     parent_id = str(value_from_row(parent_row, "ID")).strip()
     parent_title = str(value_from_row(parent_row, "Title", default="Untitled Study")).strip()
@@ -825,8 +826,9 @@ def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtu
         ):
             status_msg = f"Created (existing Short '{rec_title}')"
             sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, status_msg)
+            parent_row["Spinoff Status"] = status_msg
             print(f"Micro-Seed Short already exists for '{parent_title}'; updated Spinoff Status.")
-            return
+            return None, None
 
     print(f"Enhancement #5: Generating 45-second Micro-Seed Short from Row {parent_row_number} ('{parent_title}')...")
     micro_prompt = f"""
@@ -911,7 +913,15 @@ Return only valid JSON:
     sheets_call_with_retry(sheet.append_row, new_row, value_input_option="USER_ENTERED")
     spinoff_note = f"Created Short (Row {new_row_number} @ {next_afternoon_iso})"
     sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, spinoff_note)
+    parent_row["Spinoff Status"] = spinoff_note
+
+    new_row_dict = {
+        headers[i]: (new_row[i] if i < len(new_row) else "")
+        for i in range(len(headers))
+    }
+    records.append(new_row_dict)
     print(f"Enhancement #5 complete: Queued '{short_title}' on Row {new_row_number} for {next_afternoon_iso}.")
+    return new_row_number, new_row_dict
 
 
 def get_next_rotated_drive_asset(folder_name, state_key, asset_kind="image"):
@@ -1183,6 +1193,8 @@ for row_number, row in enumerate(records, start=2):
     sheets_call_with_retry(sheet.batch_update, batch_updates)
     print(f"Row {row_number} ('{row_title}') is now Public on YouTube and marked 'Published' ({published_sast}).")
 
+    # Safety-net fallback: if an older Devotional did not already generate its Short during Stage 1,
+    # create the Micro-Seed Short row now (duplicate guard skips if Stage 1 already created it).
     try:
         create_shorts_spinoff_micro_seed(
             parent_row_number=row_number,
@@ -1196,134 +1208,34 @@ for row_number, row in enumerate(records, start=2):
     sys.exit(0)
 
 
-# --- 4. STAGE 1: SELECT THE EARLIEST READY STUDY ---
-ready_rows = []
-for row_number, row in enumerate(records, start=2):
-    if str(value_from_row(row, "Video Status")).strip().casefold() == "ready":
-        schedule_text = str(value_from_row(row, "Scheduled Date")).strip()
-        ready_rows.append((schedule_text or "9999-12-31T23:59:59+02:00", row_number, row))
+# --- 4. SHARED HELPERS FOR MULTI-SLIDE VIDEO, CAPTIONS, VOICE & AUDIO DUCKING ---
+VOICE_FALLBACKS = {
+    "en-ZA-LukeNeural": "en-US-AndrewNeural",
+    "en-ZA-LeahNeural": "en-US-JennyNeural",
+    "en-US-AndrewNeural": "en-ZA-LukeNeural",
+    "en-US-BrianNeural": "en-US-AndrewNeural",
+    "en-US-SteffanNeural": "en-US-AndrewNeural",
+    "en-CA-LiamNeural": "en-US-AndrewNeural",
+    "en-US-JennyNeural": "en-ZA-LeahNeural",
+    "en-US-EmmaNeural": "en-US-JennyNeural",
+    "en-CA-ClaraNeural": "en-US-JennyNeural",
+}
 
-if not ready_rows:
-    print("No rows marked Ready or Approved. Nothing to do.")
-    sys.exit(0)
-
-ready_rows.sort(key=lambda item: item[0])
-_, target_row, study = ready_rows[0]
-
-study_title = str(value_from_row(study, "Title", default="Untitled Study")).strip()
-study_category = str(value_from_row(study, "Category")).strip()
-study_scripture = str(value_from_row(study, "Scripture")).strip()
-study_summary = str(value_from_row(study, "Summary")).strip()
-study_details = str(value_from_row(study, "Details")).strip()
-study_scheduled_sast = str(value_from_row(study, "Scheduled Date")).strip()
-
-video_format = str(value_from_row(study, "Video Format", default="Devotional")).strip()
-is_short = video_format.casefold() == "short"
-creative_brief = str(value_from_row(study, "Creative Brief")).strip()
-slide_breakdown = str(value_from_row(study, "Slide Breakdown")).strip()
-visual_theme = str(value_from_row(study, "Visual Theme", default="navy_gold")).strip().lower()
-voice_choice = str(value_from_row(study, "Voice Style")).strip()
-music_ref = str(value_from_row(study, "Music Track")).strip()
-background_ref = str(value_from_row(study, "Background Image")).strip()
-mix_level_raw = str(value_from_row(study, "Mix Level", default="Balanced")).strip()
-
-print(
-    f"Rendering row {target_row}: {study_title} ({video_format} | "
-    f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'})."
-)
-
-local_background, used_bg_file_id = download_drive_asset(
-    background_ref,
-    "drive_background",
-    fallback_folder_name=BG_FOLDER_NAME,
-    state_key="LAST_BG_INDEX",
-    asset_kind="image",
-)
-local_music, used_music_file_id = download_drive_asset(
-    music_ref,
-    "drive_music",
-    fallback_folder_name=MUSIC_FOLDER_NAME,
-    state_key="LAST_MUSIC_INDEX",
-    asset_kind="audio",
-)
-
-# --- 5. GENERATE MULTI-SLIDE STORYBOARD, SCRIPT, THUMBNAIL HOOK & SOCIAL POST WITH GEMINI ---
-parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
-parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
-
-length_guidance = (
-    "45 to 55 seconds, approximately 115-135 words across 2 slides."
-    if is_short else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
-)
-slide_count_guidance = (
-    "2 distinct slides (1: Hook & Anchor Verse, 2: Core Takeaway & Prayer)"
-    if is_short
-    else "4 to 5 distinct slides (1: Title & Hook, 2: Scripture Anchor, 3: Core Teaching / Word Insight, 4: Daily Application, 5: Closing Prayer)"
-)
-slide_breakdown_line = (
-    f"Optional slide breakdown guidance: {slide_breakdown}\n"
-    if slide_breakdown
-    else ""
-)
-short_related_cta_line = (
-    "- Because this Short links to a full devotional via the YouTube Shorts Related Video button, "
-    "end the final slide's narration with a brief, natural invitation to tap the related video link below "
-    "to watch the full study (never read a raw URL aloud or tell viewers to click a description link).\n"
-    if (is_short and parent_study_url)
-    else ""
-)
-
-prompt = f"""
-You are a reverent, Christ-centred Bible teacher creating a {video_format} devotional.
-Write a cohesive, warm spoken script based only on the Bible study supplied below.
-
-Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
-{slide_breakdown_line}Target length: {length_guidance}
-
-Requirements:
-- slides must be a JSON array of {slide_count_guidance}. Each slide object must contain:
-  * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
-  * "heading": clear, bold slide title (3 to 8 words)
-  * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
-  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown)
-{short_related_cta_line}- Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
-- card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
-- thumbnail_hook must be a bold, high-contrast 3 to 5 word uppercase hook for the YouTube thumbnail (e.g., STOP FEARING THE STORM or GOD'S HIDDEN PROMISE) with no trailing punctuation.
-- social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
-- Preserve the study's theological meaning and Scripture references. Do not invent quotations
-  or claim that a paraphrase is a direct Bible quotation.
-- Create a suitable YouTube title and a helpful description.
-
-Study title: {study_title}
-Category: {study_category}
-Scripture: {study_scripture}
-Summary: {study_summary}
-Detailed notes: {study_details}
-
-Return only valid JSON:
-{{
-  "youtube_title": "Compelling title | Scripture Study",
-  "youtube_description": "YouTube description with Scripture references and prayer",
-  "card_subtitle": "Short anchor Scripture or takeaway",
-  "thumbnail_hook": "3 TO 5 WORD HOOK",
-  "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
-  "slides": [
-    {{
-      "kicker": "TODAY'S FOCUS",
-      "heading": "Slide 1 Heading",
-      "body": "Concise 1-2 sentence takeaway or anchor verse.",
-      "narration": "Paragraph 1 opening hook."
-    }},
-    {{
-      "kicker": "SCRIPTURE ANCHOR",
-      "heading": "Slide 2 Heading",
-      "body": "Anchor Scripture text or key truth.",
-      "narration": "Paragraph 2 Scripture insight."
-    }}
-  ],
-  "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight."
-}}
-"""
+PALETTES = {
+    "navy_gold": ((20, 30, 48), "#F4EAD4", "#FFFFFF"),
+    "forest_cream": ((24, 42, 34), "#E9DFC8", "#F8F9FA"),
+    "burgundy_warm": ((48, 22, 28), "#F5E6CC", "#FFFFFF"),
+    "midnight_amber": ((15, 23, 42), "#FBBF24", "#F8FAFC"),
+    "royal_purple": ((36, 20, 54), "#F3E8FF", "#FFFFFF"),
+    "olive_parchment": ((42, 48, 32), "#FAF3E0", "#FFFFFF"),
+    "slate_silver": ((30, 41, 59), "#E2E8F0", "#FFFFFF"),
+    "crimson_gold": ((69, 10, 10), "#FDE68A", "#FFFFFF"),
+    "teal_sand": ((17, 48, 52), "#FEF3C7", "#FFFFFF"),
+    "charcoal_copper": ((28, 25, 23), "#FED7AA", "#FAFAF9"),
+    "indigo_pearl": ((30, 27, 75), "#E0E7FF", "#FFFFFF"),
+    "cedar_linen": ((54, 34, 24), "#F5EBE0", "#FFFFFF"),
+    "ocean_mist": ((12, 45, 72), "#BAE6FD", "#FFFFFF"),
+}
 
 
 def build_fallback_social_post(title, scripture, details_html, summary_text):
@@ -1341,7 +1253,15 @@ def build_fallback_social_post(title, scripture, details_html, summary_text):
     )
 
 
-def normalize_storyboard_slides(raw_slides, full_narration, title, scripture, subtitle, summary):
+def normalize_storyboard_slides(
+    raw_slides,
+    full_narration,
+    title,
+    scripture,
+    subtitle,
+    summary,
+    is_short_video=False,
+):
     """
     Validate and normalize Gemini's multi-slide list, falling back gracefully to
     paragraph-based slides so multi-slide rendering never crashes on malformed JSON.
@@ -1379,7 +1299,7 @@ def normalize_storyboard_slides(raw_slides, full_narration, title, scripture, su
 
     default_kickers = (
         ["TODAY'S FOCUS", "KEY TRUTH & PRAYER"]
-        if is_short
+        if is_short_video
         else ["TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TEACHING", "DAILY APPLICATION", "CLOSING PRAYER"]
     )
     target_count = min(len(default_kickers), max(2, len(paragraphs)))
@@ -1405,71 +1325,6 @@ def normalize_storyboard_slides(raw_slides, full_narration, title, scripture, su
     return fallback_slides
 
 
-script_response = generate_with_fallback(prompt)
-script_data = parse_json_response(script_response.text)
-
-raw_slides_list = script_data.get("slides")
-narration = str(script_data.get("narration", "")).strip()
-if not narration and isinstance(raw_slides_list, list):
-    narration = "\n\n".join(
-        str(s.get("narration", "")).strip()
-        for s in raw_slides_list
-        if isinstance(s, dict) and str(s.get("narration", "")).strip()
-    )
-if not narration:
-    raise RuntimeError("Gemini returned no narration; refusing to create a silent video.")
-
-youtube_title = str(script_data.get("youtube_title") or study_title).strip()[:100]
-youtube_description = str(
-    script_data.get("youtube_description")
-    or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
-).strip()
-if is_short and parent_study_url and parent_study_url not in youtube_description:
-    youtube_description = f"{youtube_description}\n\nWatch the full study: {parent_study_url}"
-card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
-
-slides_data = normalize_storyboard_slides(
-    raw_slides=raw_slides_list,
-    full_narration=narration,
-    title=study_title,
-    scripture=study_scripture,
-    subtitle=card_subtitle,
-    summary=study_summary,
-)
-print(f"Prepared {len(slides_data)}-slide storyboard for smooth Ken Burns transitions.")
-
-slide_narrations = [s["narration"] for s in slides_data if s.get("narration")]
-if len(slide_narrations) == len(slides_data):
-    narration = "\n\n".join(slide_narrations)
-
-raw_hook = str(script_data.get("thumbnail_hook") or "").strip().upper().rstrip(".!?:;,")
-if not raw_hook or len(raw_hook.split()) > 6:
-    raw_hook = " ".join(study_title.upper().split()[:4]) or "BIBLE STUDY"
-thumbnail_hook = raw_hook
-
-social_post_body = str(script_data.get("social_post") or "").strip()
-if not social_post_body:
-    social_post_body = build_fallback_social_post(
-        study_title, study_scripture, study_details, study_summary
-    )
-
-# --- 6. SYNTHESIZE VOICEOVER & CAPTURE WORD-BOUNDARY TIMINGS ---
-selected_voice = voice_choice or "en-ZA-LukeNeural"
-print(f"Selected Voice Style -> voice='{selected_voice}'")
-
-VOICE_FALLBACKS = {
-    "en-ZA-LukeNeural": "en-US-AndrewNeural",
-    "en-ZA-LeahNeural": "en-US-JennyNeural",
-    "en-US-AndrewNeural": "en-ZA-LukeNeural",
-    "en-US-BrianNeural": "en-US-AndrewNeural",
-    "en-US-SteffanNeural": "en-US-AndrewNeural",
-    "en-CA-LiamNeural": "en-US-AndrewNeural",
-    "en-US-JennyNeural": "en-ZA-LeahNeural",
-    "en-US-EmmaNeural": "en-US-JennyNeural",
-    "en-CA-ClaraNeural": "en-US-JennyNeural",
-}
-
-
 def clean_narration(raw_text):
     """Clean markdown while preserving paragraph boundaries as natural spoken pauses between points."""
     value = re.sub(r"[*_#`~<>]", "", str(raw_text or ""))
@@ -1489,7 +1344,7 @@ def clean_narration(raw_text):
     return " ...\n\n".join(paragraphs)
 
 
-async def synthesize_voiceover(text, output_path):
+async def synthesize_voiceover(text, output_path, voice_name="en-ZA-LukeNeural"):
     """
     Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
     (in seconds) so burned-in phrase captions, slide transitions, and audio ducking stay synchronized.
@@ -1497,10 +1352,10 @@ async def synthesize_voiceover(text, output_path):
     cleaned = clean_narration(text)
     if not cleaned:
         raise RuntimeError("Narration was empty after text cleanup.")
-    fallback_voice = VOICE_FALLBACKS.get(selected_voice, "en-US-AndrewNeural")
+    fallback_voice = VOICE_FALLBACKS.get(voice_name, "en-US-AndrewNeural")
 
     for attempt in range(1, 5):
-        voice = selected_voice if attempt <= 2 else fallback_voice
+        voice = voice_name if attempt <= 2 else fallback_voice
         try:
             if os.path.exists(output_path):
                 os.remove(output_path)
@@ -1532,31 +1387,6 @@ async def synthesize_voiceover(text, output_path):
             if attempt < 4:
                 await asyncio.sleep(attempt * 3)
     raise RuntimeError("Edge TTS failed after four attempts.")
-
-
-VOICE_PATH = "voiceover.mp3"
-word_timings, cleaned_narration_text = asyncio.run(synthesize_voiceover(narration, VOICE_PATH))
-
-
-# --- 7. BUILD MULTI-SLIDE VIDEO CARDS, SMOOTH KEN BURNS ZOOM & CUSTOM YOUTUBE THUMBNAIL ---
-PALETTES = {
-    "navy_gold": ((20, 30, 48), "#F4EAD4", "#FFFFFF"),
-    "forest_cream": ((24, 42, 34), "#E9DFC8", "#F8F9FA"),
-    "burgundy_warm": ((48, 22, 28), "#F5E6CC", "#FFFFFF"),
-    "midnight_amber": ((15, 23, 42), "#FBBF24", "#F8FAFC"),
-    "royal_purple": ((36, 20, 54), "#F3E8FF", "#FFFFFF"),
-    "olive_parchment": ((42, 48, 32), "#FAF3E0", "#FFFFFF"),
-    "slate_silver": ((30, 41, 59), "#E2E8F0", "#FFFFFF"),
-    "crimson_gold": ((69, 10, 10), "#FDE68A", "#FFFFFF"),
-    "teal_sand": ((17, 48, 52), "#FEF3C7", "#FFFFFF"),
-    "charcoal_copper": ((28, 25, 23), "#FED7AA", "#FAFAF9"),
-    "indigo_pearl": ((30, 27, 75), "#E0E7FF", "#FFFFFF"),
-    "cedar_linen": ((54, 34, 24), "#F5EBE0", "#FFFFFF"),
-    "ocean_mist": ((12, 45, 72), "#BAE6FD", "#FFFFFF"),
-}
-bg_rgb, heading_color, body_color = PALETTES.get(
-    visual_theme, PALETTES["navy_gold"]
-)
 
 
 def load_font(size, bold=False):
@@ -1596,6 +1426,11 @@ def render_slide_layers(
     total_slides,
     target_w,
     target_h,
+    study_title,
+    study_scripture,
+    card_subtitle,
+    theme_colors,
+    is_short_video=False,
     background_path="",
     zoom_margin_ratio=1.18,
 ):
@@ -1605,6 +1440,7 @@ def render_slide_layers(
        for clearly visible sub-pixel Ken Burns zoom & pan.
     2. fg_rgba: crisp static transparent RGBA overlay for the gold border, text, and slide counter.
     """
+    bg_rgb, heading_color, body_color = theme_colors
     hi_w = int(round(target_w * zoom_margin_ratio))
     hi_h = int(round(target_h * zoom_margin_ratio))
     base_color = tuple(int(channel) for channel in bg_rgb)
@@ -1646,9 +1482,9 @@ def render_slide_layers(
         width=max(2, int(target_w * 0.0025)),
     )
 
-    kicker_font = load_font(int(target_w * (0.024 if is_short else 0.018)), bold=True)
-    title_font = load_font(int(target_w * (0.046 if is_short else 0.048)), bold=True)
-    subtitle_font = load_font(int(target_w * (0.034 if is_short else 0.031)))
+    kicker_font = load_font(int(target_w * (0.024 if is_short_video else 0.018)), bold=True)
+    title_font = load_font(int(target_w * (0.046 if is_short_video else 0.048)), bold=True)
+    subtitle_font = load_font(int(target_w * (0.034 if is_short_video else 0.031)))
     scripture_font = load_font(int(target_w * 0.022))
     footer_font = load_font(int(target_w * 0.018))
 
@@ -1807,7 +1643,19 @@ def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_durat
     return VideoClip(make_frame, duration=slide_duration)
 
 
-def build_animated_slide_clips(slides, out_w, out_h, background_path, word_events, total_duration):
+def build_animated_slide_clips(
+    slides,
+    out_w,
+    out_h,
+    background_path,
+    word_events,
+    total_duration,
+    study_title,
+    study_scripture,
+    card_subtitle,
+    theme_colors,
+    is_short_video=False,
+):
     """Build timed smooth sub-pixel Ken Burns slides joined by gentle crossfades."""
     n = len(slides)
     crossfade_sec = 0.75 if (n > 1 and total_duration > n * 2.5) else 0.0
@@ -1821,6 +1669,11 @@ def build_animated_slide_clips(slides, out_w, out_h, background_path, word_event
             total_slides=n,
             target_w=out_w,
             target_h=out_h,
+            study_title=study_title,
+            study_scripture=study_scripture,
+            card_subtitle=card_subtitle,
+            theme_colors=theme_colors,
+            is_short_video=is_short_video,
             background_path=background_path,
             zoom_margin_ratio=1.18,
         )
@@ -1943,14 +1796,14 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
     print(f"Generated 1280x720 YouTube thumbnail ('{hook_text}') -> {output_path}")
 
 
-def build_phrase_cues(word_events, fallback_text, total_audio_duration):
+def build_phrase_cues(word_events, fallback_text, total_audio_duration, is_short_video=False):
     """
     Group WordBoundary events into readable 4-6 word phrase cues (start_sec, end_sec, text).
     Falls back to proportional word-count segmentation if word_events is empty.
     """
     cues = []
     if word_events:
-        max_words = 5 if is_short else 6
+        max_words = 5 if is_short_video else 6
         buf_words = []
         buf_start = None
         last_end = 0.0
@@ -1982,7 +1835,7 @@ def build_phrase_cues(word_events, fallback_text, total_audio_duration):
         clean_words = [w for w in fallback_text.replace("...", " ").split() if w]
         if not clean_words:
             return []
-        chunk_size = 5 if is_short else 6
+        chunk_size = 5 if is_short_video else 6
         chunks = [" ".join(clean_words[i:i + chunk_size]) for i in range(0, len(clean_words), chunk_size)]
         total_w = sum(len(c.split()) for c in chunks)
         cursor = 0.15
@@ -2005,19 +1858,20 @@ def build_phrase_cues(word_events, fallback_text, total_audio_duration):
     return normalized
 
 
-def build_caption_clips(cues, video_w, video_h):
+def build_caption_clips(cues, video_w, video_h, theme_colors, is_short_video=False):
     """Pre-render crisp Pillow RGBA lower-third caption pills and wrap them as timed ImageClips."""
     if not cues:
         return []
 
-    font_size = int(video_w * (0.044 if is_short else 0.030))
+    _, heading_color, body_color = theme_colors
+    font_size = int(video_w * (0.044 if is_short_video else 0.030))
     cap_font = load_font(font_size, bold=True)
-    max_box_w = int(video_w * (0.86 if is_short else 0.78))
+    max_box_w = int(video_w * (0.86 if is_short_video else 0.78))
     pad_x = int(font_size * 0.85)
     pad_y = int(font_size * 0.45)
     line_gap = int(font_size * 0.25)
 
-    center_y = int(video_h * (0.69 if is_short else 0.67))
+    center_y = int(video_h * (0.69 if is_short_video else 0.67))
     dummy_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
 
     caption_clips = []
@@ -2073,7 +1927,7 @@ def build_caption_clips(cues, video_w, video_h):
     return caption_clips
 
 
-# --- 7b. MULTI-TRACK AUDIO NORMALIZATION & SPEECH-DRIVEN DUCKING ---
+# --- MULTI-TRACK AUDIO NORMALIZATION & SPEECH-DRIVEN DUCKING ---
 MIX_LEVEL_PRESETS = {
     "mute": 0.00,
     "off": 0.00,
@@ -2248,225 +2102,473 @@ def build_ducked_music_track(
     return ducked_clip
 
 
-THUMBNAIL_PATH = "youtube_thumbnail.jpg"
-make_youtube_thumbnail(
-    output_path=THUMBNAIL_PATH,
-    hook_text=thumbnail_hook,
-    scripture_text=study_scripture,
-    background_path=local_background,
-    theme_name=visual_theme,
-)
+# --- 5. STAGE 1 RENDERER: RENDER, UPLOAD UNLISTED & SEND REVIEW NOTIFICATION ---
+def render_and_stage_row(target_row, study):
+    """
+    Render a single study row (Devotional or Short), upload to YouTube as Unlisted,
+    route to category playlist, post comment, update Sheet1 to Pending Review,
+    send the Gmail review alert, and return (youtube_url, is_short).
+    """
+    study_title = str(value_from_row(study, "Title", default="Untitled Study")).strip()
+    study_category = str(value_from_row(study, "Category")).strip()
+    study_scripture = str(value_from_row(study, "Scripture")).strip()
+    study_summary = str(value_from_row(study, "Summary")).strip()
+    study_details = str(value_from_row(study, "Details")).strip()
+    study_scheduled_sast = str(value_from_row(study, "Scheduled Date")).strip()
 
-# --- 8. ASSEMBLE MULTI-SLIDE KEN BURNS VIDEO, CAPTIONS & DUCKED AUDIO ---
-VIDEO_PATH = "bible_study_video.mp4"
-voice_clip = None
-music_clip = None
-final_audio = None
-base_slides_clip = None
-individual_slide_clips = []
-caption_overlay_clips = []
-video_clip = None
-
-try:
-    voice_clip = AudioFileClip(VOICE_PATH)
-    duration = max(voice_clip.duration + 1.5, 5.0)
-    audio_layers = [voice_clip]
-
-    mix_gain, mix_label = resolve_mix_level(mix_level_raw)
-    if mix_gain <= 0.0:
-        print(f"Mix Level is '{mix_label}'; rendering voice-only audio without background music.")
-    elif local_music and os.path.isfile(local_music):
-        try:
-            music_clip = AudioFileClip(local_music)
-            music_ducked = build_ducked_music_track(
-                raw_music_clip=music_clip,
-                total_duration=duration,
-                base_gain=mix_gain,
-                word_events=word_timings,
-                voice_duration=voice_clip.duration,
-                duck_ratio=0.45,
-                ramp_sec=0.18,
-            )
-            audio_layers.append(music_ducked)
-        except Exception as exc:
-            print(f"WARNING: Background music could not be added: {exc}")
-
-    final_audio = CompositeAudioClip(audio_layers).set_duration(duration)
-    card_w, card_h = (1080, 1920) if is_short else (1920, 1080)
-
-    base_slides_clip, individual_slide_clips = build_animated_slide_clips(
-        slides=slides_data,
-        out_w=card_w,
-        out_h=card_h,
-        background_path=local_background,
-        word_events=word_timings,
-        total_duration=duration,
-    )
-
-    phrase_cues = build_phrase_cues(word_timings, cleaned_narration_text, voice_clip.duration)
-    caption_overlay_clips = build_caption_clips(phrase_cues, card_w, card_h)
-
-    if caption_overlay_clips:
-        video_clip = CompositeVideoClip(
-            [base_slides_clip] + caption_overlay_clips,
-            size=(card_w, card_h),
-        ).set_duration(duration).set_audio(final_audio)
-    else:
-        video_clip = base_slides_clip.set_audio(final_audio)
+    video_format = str(value_from_row(study, "Video Format", default="Devotional")).strip()
+    is_short = video_format.casefold() == "short"
+    creative_brief = str(value_from_row(study, "Creative Brief")).strip()
+    slide_breakdown = str(value_from_row(study, "Slide Breakdown")).strip()
+    visual_theme = str(value_from_row(study, "Visual Theme", default="navy_gold")).strip().lower()
+    voice_choice = str(value_from_row(study, "Voice Style")).strip()
+    music_ref = str(value_from_row(study, "Music Track")).strip()
+    background_ref = str(value_from_row(study, "Background Image")).strip()
+    mix_level_raw = str(value_from_row(study, "Mix Level", default="Balanced")).strip()
 
     print(
-        f"Rendering {VIDEO_PATH} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides (18% zoom+pan), "
-        "burned-in captions & audio ducking..."
-    )
-    video_clip.write_videofile(
-        VIDEO_PATH,
-        fps=30,
-        codec="libx264",
-        audio_codec="aac",
-        preset="medium",
-        threads=2,
-        temp_audiofile="video_temp_audio.m4a",
-        remove_temp=True,
-        logger="bar",
-    )
-finally:
-    for c_clip in caption_overlay_clips:
-        try:
-            c_clip.close()
-        except Exception:
-            pass
-    for s_clip in individual_slide_clips:
-        try:
-            s_clip.close()
-        except Exception:
-            pass
-    if video_clip is not None:
-        video_clip.close()
-    if base_slides_clip is not None:
-        base_slides_clip.close()
-    if final_audio is not None:
-        final_audio.close()
-    if music_clip is not None:
-        music_clip.close()
-    if voice_clip is not None:
-        voice_clip.close()
-
-if not os.path.isfile(VIDEO_PATH) or os.path.getsize(VIDEO_PATH) < 10_000:
-    raise RuntimeError("Video render did not produce a valid MP4 file.")
-
-
-# --- 9. UPLOAD TO YOUTUBE AS UNLISTED FOR REVIEW, THUMBNAIL, PLAYLIST & COMMENT ---
-video_body = {
-    "snippet": {
-        "title": youtube_title,
-        "description": youtube_description,
-        "categoryId": "22",
-        "defaultLanguage": "en",
-        "tags": ["Bible Study", "Christian Devotional", "Scripture", "Prayer"],
-    },
-    "status": {
-        "privacyStatus": "unlisted",
-        "selfDeclaredMadeForKids": False,
-        "embeddable": True,
-    },
-}
-media = MediaFileUpload(
-    VIDEO_PATH,
-    mimetype="video/mp4",
-    resumable=True,
-    chunksize=8 * 1024 * 1024,
-)
-upload_request = youtube.videos().insert(
-    part="snippet,status",
-    body=video_body,
-    media_body=media,
-)
-upload_response = None
-while upload_response is None:
-    upload_status, upload_response = upload_request.next_chunk(num_retries=5)
-    if upload_status is not None:
-        print(f"YouTube upload progress: {int(upload_status.progress() * 100)}%")
-
-video_id = upload_response.get("id") if upload_response else None
-if not video_id:
-    raise RuntimeError(f"YouTube upload returned no video ID: {upload_response}")
-
-if os.path.isfile(THUMBNAIL_PATH):
-    try:
-        if is_short:
-            time.sleep(8)
-        youtube.thumbnails().set(
-            videoId=video_id,
-            media_body=MediaFileUpload(THUMBNAIL_PATH, mimetype="image/jpeg"),
-        ).execute()
-        print(f"Custom thumbnail uploaded successfully for video {video_id}.")
-    except Exception as thumb_err:
-        print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
-
-playlist_status = assign_video_to_category_playlist(video_id, study_category)
-
-youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-
-if is_short and parent_study_url and parent_study_url != youtube_url:
-    final_social_post = (
-        social_post_body
-        if parent_study_url in social_post_body
-        else f"{social_post_body}\n\nWatch the full study: {parent_study_url}"
-    )
-    comment_body = final_social_post
-elif is_short:
-    final_social_post = (
-        social_post_body
-        if youtube_url in social_post_body
-        else f"{social_post_body}\n\nWatch this Short: {youtube_url}"
-    )
-    comment_body = social_post_body
-else:
-    final_social_post = (
-        social_post_body
-        if youtube_url in social_post_body
-        else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
-    )
-    comment_body = social_post_body
-
-comment_status = post_youtube_comment(video_id, comment_body)
-
-sheet_updates = [
-    {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
-    {"range": gspread.utils.rowcol_to_a1(target_row, STATUS_COL), "values": [["Pending Review"]]},
-    {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
-    {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
-    {"range": gspread.utils.rowcol_to_a1(target_row, PLAYLIST_STATUS_COL), "values": [[playlist_status]]},
-]
-if used_music_file_id:
-    sheet_updates.append(
-        {"range": gspread.utils.rowcol_to_a1(target_row, MUSIC_TRACK_COL), "values": [[used_music_file_id]]}
-    )
-if used_bg_file_id:
-    sheet_updates.append(
-        {"range": gspread.utils.rowcol_to_a1(target_row, BG_IMAGE_COL), "values": [[used_bg_file_id]]}
+        f"Rendering row {target_row}: {study_title} ({video_format} | "
+        f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'})."
     )
 
-sheets_call_with_retry(sheet.batch_update, sheet_updates)
-print(f"Uploaded video as Unlisted (Pending Review): {youtube_url}")
-print(
-    f"Row {target_row} updated -> Comment: '{comment_status}' | Playlist: '{playlist_status}'."
-)
+    local_background, used_bg_file_id = download_drive_asset(
+        background_ref,
+        f"drive_background_r{target_row}",
+        fallback_folder_name=BG_FOLDER_NAME,
+        state_key="LAST_BG_INDEX",
+        asset_kind="image",
+    )
+    local_music, used_music_file_id = download_drive_asset(
+        music_ref,
+        f"drive_music_r{target_row}",
+        fallback_folder_name=MUSIC_FOLDER_NAME,
+        state_key="LAST_MUSIC_INDEX",
+        asset_kind="audio",
+    )
 
-try:
-    send_review_notification(
-        target_row,
-        study_title,
-        youtube_url,
-        scheduled_sast=study_scheduled_sast,
-        social_post=final_social_post,
-        comment_status=comment_status,
-        playlist_status=playlist_status,
+    # Generate multi-slide storyboard, script, thumbnail hook & social post with Gemini
+    parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
+    parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
+
+    length_guidance = (
+        "45 to 55 seconds, approximately 115-135 words across 2 slides."
+        if is_short else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
+    )
+    slide_count_guidance = (
+        "2 distinct slides (1: Hook & Anchor Verse, 2: Core Takeaway & Prayer)"
+        if is_short
+        else "4 to 5 distinct slides (1: Title & Hook, 2: Scripture Anchor, 3: Core Teaching / Word Insight, 4: Daily Application, 5: Closing Prayer)"
+    )
+    slide_breakdown_line = (
+        f"Optional slide breakdown guidance: {slide_breakdown}\n"
+        if slide_breakdown
+        else ""
+    )
+    short_related_cta_line = (
+        "- Because this Short links to a full devotional via the YouTube Shorts Related Video button, "
+        "end the final slide's narration with a brief, natural invitation to tap the related video link below "
+        "to watch the full study (never read a raw URL aloud or tell viewers to click a description link).\n"
+        if (is_short and parent_study_url)
+        else ""
+    )
+
+    prompt = f"""
+You are a reverent, Christ-centred Bible teacher creating a {video_format} devotional.
+Write a cohesive, warm spoken script based only on the Bible study supplied below.
+
+Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
+{slide_breakdown_line}Target length: {length_guidance}
+
+Requirements:
+- slides must be a JSON array of {slide_count_guidance}. Each slide object must contain:
+  * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
+  * "heading": clear, bold slide title (3 to 8 words)
+  * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
+  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown)
+{short_related_cta_line}- Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
+- card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
+- thumbnail_hook must be a bold, high-contrast 3 to 5 word uppercase hook for the YouTube thumbnail (e.g., STOP FEARING THE STORM or GOD'S HIDDEN PROMISE) with no trailing punctuation.
+- social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
+- Preserve the study's theological meaning and Scripture references. Do not invent quotations
+  or claim that a paraphrase is a direct Bible quotation.
+- Create a suitable YouTube title and a helpful description.
+
+Study title: {study_title}
+Category: {study_category}
+Scripture: {study_scripture}
+Summary: {study_summary}
+Detailed notes: {study_details}
+
+Return only valid JSON:
+{{
+  "youtube_title": "Compelling title | Scripture Study",
+  "youtube_description": "YouTube description with Scripture references and prayer",
+  "card_subtitle": "Short anchor Scripture or takeaway",
+  "thumbnail_hook": "3 TO 5 WORD HOOK",
+  "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
+  "slides": [
+    {{
+      "kicker": "TODAY'S FOCUS",
+      "heading": "Slide 1 Heading",
+      "body": "Concise 1-2 sentence takeaway or anchor verse.",
+      "narration": "Paragraph 1 opening hook."
+    }},
+    {{
+      "kicker": "SCRIPTURE ANCHOR",
+      "heading": "Slide 2 Heading",
+      "body": "Anchor Scripture text or key truth.",
+      "narration": "Paragraph 2 Scripture insight."
+    }}
+  ],
+  "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight."
+}}
+"""
+
+    script_response = generate_with_fallback(prompt)
+    script_data = parse_json_response(script_response.text)
+
+    raw_slides_list = script_data.get("slides")
+    narration = str(script_data.get("narration", "")).strip()
+    if not narration and isinstance(raw_slides_list, list):
+        narration = "\n\n".join(
+            str(s.get("narration", "")).strip()
+            for s in raw_slides_list
+            if isinstance(s, dict) and str(s.get("narration", "")).strip()
+        )
+    if not narration:
+        raise RuntimeError("Gemini returned no narration; refusing to create a silent video.")
+
+    youtube_title = str(script_data.get("youtube_title") or study_title).strip()[:100]
+    youtube_description = str(
+        script_data.get("youtube_description")
+        or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
+    ).strip()
+    if is_short and parent_study_url and parent_study_url not in youtube_description:
+        youtube_description = f"{youtube_description}\n\nWatch the full study: {parent_study_url}"
+    card_subtitle = str(script_data.get("card_subtitle") or study_scripture).strip()
+
+    slides_data = normalize_storyboard_slides(
+        raw_slides=raw_slides_list,
+        full_narration=narration,
+        title=study_title,
+        scripture=study_scripture,
+        subtitle=card_subtitle,
+        summary=study_summary,
         is_short_video=is_short,
-        parent_study_url=parent_study_url,
-        parent_study_title=parent_study_title,
     )
-except Exception as exc:
-    print(f"WARNING: Video uploaded, but review email failed: {exc}")
+    print(f"Prepared {len(slides_data)}-slide storyboard for smooth Ken Burns transitions.")
 
-print(f"Completed successfully for spreadsheet row {target_row}.")
+    slide_narrations = [s["narration"] for s in slides_data if s.get("narration")]
+    if len(slide_narrations) == len(slides_data):
+        narration = "\n\n".join(slide_narrations)
+
+    raw_hook = str(script_data.get("thumbnail_hook") or "").strip().upper().rstrip(".!?:;,")
+    if not raw_hook or len(raw_hook.split()) > 6:
+        raw_hook = " ".join(study_title.upper().split()[:4]) or "BIBLE STUDY"
+    thumbnail_hook = raw_hook
+
+    social_post_body = str(script_data.get("social_post") or "").strip()
+    if not social_post_body:
+        social_post_body = build_fallback_social_post(
+            study_title, study_scripture, study_details, study_summary
+        )
+
+    # Synthesize voiceover & capture WordBoundary timings
+    selected_voice = voice_choice or "en-ZA-LukeNeural"
+    print(f"Selected Voice Style -> voice='{selected_voice}'")
+    voice_path = f"voiceover_r{target_row}.mp3"
+    word_timings, cleaned_narration_text = asyncio.run(
+        synthesize_voiceover(narration, voice_path, voice_name=selected_voice)
+    )
+
+    # Generate custom 1280x720 YouTube thumbnail
+    theme_colors = PALETTES.get(visual_theme, PALETTES["navy_gold"])
+    thumbnail_path = f"youtube_thumbnail_r{target_row}.jpg"
+    make_youtube_thumbnail(
+        output_path=thumbnail_path,
+        hook_text=thumbnail_hook,
+        scripture_text=study_scripture,
+        background_path=local_background,
+        theme_name=visual_theme,
+    )
+
+    # Assemble multi-slide Ken Burns video, burned-in captions & ducked audio
+    video_path = f"bible_study_video_r{target_row}.mp4"
+    voice_clip = None
+    music_clip = None
+    final_audio = None
+    base_slides_clip = None
+    individual_slide_clips = []
+    caption_overlay_clips = []
+    video_clip = None
+
+    try:
+        voice_clip = AudioFileClip(voice_path)
+        duration = max(voice_clip.duration + 1.5, 5.0)
+        audio_layers = [voice_clip]
+
+        mix_gain, mix_label = resolve_mix_level(mix_level_raw)
+        if mix_gain <= 0.0:
+            print(f"Mix Level is '{mix_label}'; rendering voice-only audio without background music.")
+        elif local_music and os.path.isfile(local_music):
+            try:
+                music_clip = AudioFileClip(local_music)
+                music_ducked = build_ducked_music_track(
+                    raw_music_clip=music_clip,
+                    total_duration=duration,
+                    base_gain=mix_gain,
+                    word_events=word_timings,
+                    voice_duration=voice_clip.duration,
+                    duck_ratio=0.45,
+                    ramp_sec=0.18,
+                )
+                audio_layers.append(music_ducked)
+            except Exception as exc:
+                print(f"WARNING: Background music could not be added: {exc}")
+
+        final_audio = CompositeAudioClip(audio_layers).set_duration(duration)
+        card_w, card_h = (1080, 1920) if is_short else (1920, 1080)
+
+        base_slides_clip, individual_slide_clips = build_animated_slide_clips(
+            slides=slides_data,
+            out_w=card_w,
+            out_h=card_h,
+            background_path=local_background,
+            word_events=word_timings,
+            total_duration=duration,
+            study_title=study_title,
+            study_scripture=study_scripture,
+            card_subtitle=card_subtitle,
+            theme_colors=theme_colors,
+            is_short_video=is_short,
+        )
+
+        phrase_cues = build_phrase_cues(
+            word_timings,
+            cleaned_narration_text,
+            voice_clip.duration,
+            is_short_video=is_short,
+        )
+        caption_overlay_clips = build_caption_clips(
+            phrase_cues,
+            card_w,
+            card_h,
+            theme_colors=theme_colors,
+            is_short_video=is_short,
+        )
+
+        if caption_overlay_clips:
+            video_clip = CompositeVideoClip(
+                [base_slides_clip] + caption_overlay_clips,
+                size=(card_w, card_h),
+            ).set_duration(duration).set_audio(final_audio)
+        else:
+            video_clip = base_slides_clip.set_audio(final_audio)
+
+        print(
+            f"Rendering {video_path} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides (18% zoom+pan), "
+            "burned-in captions & audio ducking..."
+        )
+        video_clip.write_videofile(
+            video_path,
+            fps=30,
+            codec="libx264",
+            audio_codec="aac",
+            preset="medium",
+            threads=2,
+            temp_audiofile=f"video_temp_audio_r{target_row}.m4a",
+            remove_temp=True,
+            logger="bar",
+        )
+    finally:
+        for c_clip in caption_overlay_clips:
+            try:
+                c_clip.close()
+            except Exception:
+                pass
+        for s_clip in individual_slide_clips:
+            try:
+                s_clip.close()
+            except Exception:
+                pass
+        if video_clip is not None:
+            video_clip.close()
+        if base_slides_clip is not None:
+            base_slides_clip.close()
+        if final_audio is not None:
+            final_audio.close()
+        if music_clip is not None:
+            music_clip.close()
+        if voice_clip is not None:
+            voice_clip.close()
+
+    if not os.path.isfile(video_path) or os.path.getsize(video_path) < 10_000:
+        raise RuntimeError("Video render did not produce a valid MP4 file.")
+
+    # Upload to YouTube as Unlisted for review, set thumbnail, playlist & comment
+    video_body = {
+        "snippet": {
+            "title": youtube_title,
+            "description": youtube_description,
+            "categoryId": "22",
+            "defaultLanguage": "en",
+            "tags": ["Bible Study", "Christian Devotional", "Scripture", "Prayer"],
+        },
+        "status": {
+            "privacyStatus": "unlisted",
+            "selfDeclaredMadeForKids": False,
+            "embeddable": True,
+        },
+    }
+    media = MediaFileUpload(
+        video_path,
+        mimetype="video/mp4",
+        resumable=True,
+        chunksize=8 * 1024 * 1024,
+    )
+    upload_request = youtube.videos().insert(
+        part="snippet,status",
+        body=video_body,
+        media_body=media,
+    )
+    upload_response = None
+    while upload_response is None:
+        upload_status, upload_response = upload_request.next_chunk(num_retries=5)
+        if upload_status is not None:
+            print(f"YouTube upload progress: {int(upload_status.progress() * 100)}%")
+
+    video_id = upload_response.get("id") if upload_response else None
+    if not video_id:
+        raise RuntimeError(f"YouTube upload returned no video ID: {upload_response}")
+
+    if os.path.isfile(thumbnail_path):
+        try:
+            if is_short:
+                time.sleep(8)
+            youtube.thumbnails().set(
+                videoId=video_id,
+                media_body=MediaFileUpload(thumbnail_path, mimetype="image/jpeg"),
+            ).execute()
+            print(f"Custom thumbnail uploaded successfully for video {video_id}.")
+        except Exception as thumb_err:
+            print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
+
+    playlist_status = assign_video_to_category_playlist(video_id, study_category)
+    youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+
+    if is_short and parent_study_url and parent_study_url != youtube_url:
+        final_social_post = (
+            social_post_body
+            if parent_study_url in social_post_body
+            else f"{social_post_body}\n\nWatch the full study: {parent_study_url}"
+        )
+        comment_body = final_social_post
+    elif is_short:
+        final_social_post = (
+            social_post_body
+            if youtube_url in social_post_body
+            else f"{social_post_body}\n\nWatch this Short: {youtube_url}"
+        )
+        comment_body = social_post_body
+    else:
+        final_social_post = (
+            social_post_body
+            if youtube_url in social_post_body
+            else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
+        )
+        comment_body = social_post_body
+
+    comment_status = post_youtube_comment(video_id, comment_body)
+
+    sheet_updates = [
+        {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, STATUS_COL), "values": [["Pending Review"]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, PLAYLIST_STATUS_COL), "values": [[playlist_status]]},
+    ]
+    if used_music_file_id:
+        sheet_updates.append(
+            {"range": gspread.utils.rowcol_to_a1(target_row, MUSIC_TRACK_COL), "values": [[used_music_file_id]]}
+        )
+    if used_bg_file_id:
+        sheet_updates.append(
+            {"range": gspread.utils.rowcol_to_a1(target_row, BG_IMAGE_COL), "values": [[used_bg_file_id]]}
+        )
+
+    sheets_call_with_retry(sheet.batch_update, sheet_updates)
+
+    # Keep in-memory study dictionary synced for immediate child Short parent-title resolution
+    study["YouTube URL"] = youtube_url
+    study["Video Status"] = "Pending Review"
+    study["Social Post"] = final_social_post
+    study["Comment Status"] = comment_status
+    study["Playlist Status"] = playlist_status
+    if used_music_file_id:
+        study["Music Track"] = used_music_file_id
+    if used_bg_file_id:
+        study["Background Image"] = used_bg_file_id
+
+    print(f"Uploaded video as Unlisted (Pending Review): {youtube_url}")
+    print(
+        f"Row {target_row} updated -> Comment: '{comment_status}' | Playlist: '{playlist_status}'."
+    )
+
+    try:
+        send_review_notification(
+            target_row,
+            study_title,
+            youtube_url,
+            scheduled_sast=study_scheduled_sast,
+            social_post=final_social_post,
+            comment_status=comment_status,
+            playlist_status=playlist_status,
+            is_short_video=is_short,
+            parent_study_url=parent_study_url,
+            parent_study_title=parent_study_title,
+        )
+    except Exception as exc:
+        print(f"WARNING: Video uploaded, but review email failed: {exc}")
+
+    print(f"Completed successfully for spreadsheet row {target_row}.")
+    return youtube_url, is_short
+
+
+# --- 6. SELECT THE EARLIEST READY STUDY & IMMEDIATELY CHAIN LINKED SHORT ---
+ready_rows = []
+for row_number, row in enumerate(records, start=2):
+    if str(value_from_row(row, "Video Status")).strip().casefold() == "ready":
+        schedule_text = str(value_from_row(row, "Scheduled Date")).strip()
+        ready_rows.append((schedule_text or "9999-12-31T23:59:59+02:00", row_number, row))
+
+if not ready_rows:
+    print("No rows marked Ready or Approved. Nothing to do.")
+    sys.exit(0)
+
+ready_rows.sort(key=lambda item: item[0])
+_, target_row, study = ready_rows[0]
+
+parent_youtube_url, rendered_is_short = render_and_stage_row(target_row, study)
+
+# If a full-length Devotional was just rendered, immediately generate and render its
+# linked Micro-Seed Short while the Devotional is Unlisted so both can be linked & reviewed together.
+if not rendered_is_short:
+    try:
+        parent_sched = str(value_from_row(study, "Scheduled Date")).strip()
+        child_row_num, child_study = create_shorts_spinoff_micro_seed(
+            parent_row_number=target_row,
+            parent_row=study,
+            parent_youtube_url=parent_youtube_url,
+            parent_scheduled_iso=parent_sched,
+        )
+        if child_row_num and child_study:
+            print(
+                f"Immediately rendering linked Micro-Seed Short on Row {child_row_num} "
+                f"while Row {target_row} is Unlisted..."
+            )
+            render_and_stage_row(child_row_num, child_study)
+    except Exception as child_exc:
+        print(
+            f"WARNING: Devotional Row {target_row} succeeded, but immediate Micro-Seed Short "
+            f"generation/render encountered an error: {child_exc}"
+        )
