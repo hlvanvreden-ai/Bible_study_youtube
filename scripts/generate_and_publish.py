@@ -86,29 +86,6 @@ if not MODEL_NAMES:
     raise RuntimeError("GEMINI_MODEL_FALLBACKS contains no model names.")
 
 
-def ensure_future_sast_iso(raw_sched_str):
-    """Return a valid future timestamp in South African Standard Time."""
-    now = datetime.now(SAST_TZ)
-    minimum = now + timedelta(minutes=15)
-
-    if not raw_sched_str:
-        return (now + timedelta(minutes=30)).isoformat(timespec="seconds")
-
-    try:
-        parsed = datetime.fromisoformat(raw_sched_str.strip().replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=SAST_TZ)
-        parsed = parsed.astimezone(SAST_TZ)
-        if parsed <= minimum:
-            parsed = now + timedelta(minutes=30)
-            print(f"Scheduled time was too soon; moved to {parsed.isoformat(timespec='seconds')}.")
-        return parsed.isoformat(timespec="seconds")
-    except ValueError:
-        fallback = now + timedelta(minutes=30)
-        print(f"Could not parse scheduled date '{raw_sched_str}'; using {fallback.isoformat()}.")
-        return fallback.isoformat(timespec="seconds")
-
-
 def format_iso_to_sast(raw_iso_str, fallback_iso=""):
     """Convert a YouTube ISO-8601 timestamp into SAST (+02:00) string."""
     value = str(raw_iso_str or "").strip()
@@ -193,7 +170,6 @@ def send_review_notification(
         return
 
     safe_title = html.escape(study_title)
-    safe_sched = html.escape(scheduled_sast or "Next available slot")
     safe_playlist = html.escape(playlist_status) if playlist_status else ""
     safe_social = html.escape(social_post.strip()).replace("\n", "<br>") if social_post.strip() else ""
     safe_comment_badge = (
@@ -243,10 +219,10 @@ def send_review_notification(
     message["To"] = NOTIFY_EMAIL
     message.set_content(
         f"Your Bible study video '{study_title}' (row {row_idx}) has been uploaded as Unlisted.\n"
-        f"Scheduled Publish (SAST): {scheduled_sast or 'Next available slot'}\n"
+        f"Publish Mode: Goes Public immediately upon approval\n"
         f"{plain_playlist_line}\n"
         f"1. Watch Video on YouTube:\n{youtube_url}\n\n"
-        f"2. Approve & Schedule:\n{approve_link}\n\n"
+        f"2. Approve & Publish Now:\n{approve_link}\n\n"
         f"3. Reject:\n{reject_link}\n"
         f"{plain_related_section}"
         f"{plain_social_section}"
@@ -291,7 +267,7 @@ def send_review_notification(
       </div>
       <h2 style="color:#f4ead4;margin:8px 0 10px;font-size:21px;">{safe_title}</h2>
       <p style="color:#cbd5e1;font-size:14px;margin:0 0 8px;">
-        <strong>Target Publish (SAST):</strong> {safe_sched}
+        <strong>Publish Mode:</strong> Goes Public immediately upon approval
       </p>
       {playlist_meta_line}
 
@@ -302,7 +278,7 @@ def send_review_notification(
           <td width="48%" align="center" style="padding-right:6px;">
             <a href="{approve_link}" target="_blank"
                style="display:block;background:#16a34a;color:#ffffff;text-decoration:none;padding:14px 12px;border-radius:8px;font-weight:bold;font-size:15px;">
-              &#9989; Approve &amp; Schedule
+              &#9989; Approve &amp; Publish Now
             </a>
           </td>
           <td width="48%" align="center" style="padding-left:6px;">
@@ -815,7 +791,7 @@ def build_fallback_micro_seed(title, scripture, summary, details_html, parent_ur
 def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtube_url, parent_scheduled_iso):
     """
     Enhancement #5: Extract a standalone 45-second Micro-Seed YouTube Short from an
-    approved full Devotional and append it to Sheet1 scheduled for the following afternoon.
+    approved full Devotional and append it to Sheet1 queued for the following afternoon.
     """
     parent_format = str(value_from_row(parent_row, "Video Format", default="Devotional")).strip()
     if "short" in parent_format.casefold():
@@ -1125,7 +1101,7 @@ if DISPATCH_ACTION == "send_approval_notifications":
         print(f"Successfully sent {sent_count} approval notification(s).")
     sys.exit(0)
 
-# --- 3. STAGE 2: SCHEDULE AN APPROVED VIDEO BEFORE RENDERING A NEW ONE ---
+# --- 3. STAGE 2: PUBLISH AN APPROVED VIDEO IMMEDIATELY BEFORE RENDERING A NEW ONE ---
 for row_number, row in enumerate(records, start=2):
     status = str(value_from_row(row, "Video Status")).strip().casefold()
     if status != "approved":
@@ -1161,7 +1137,7 @@ for row_number, row in enumerate(records, start=2):
     existing_playlist_status = str(value_from_row(row, "Playlist Status")).strip()
     canonical_yt_url = video_url or f"https://www.youtube.com/watch?v={video_id}"
 
-    # Case A: Video was already manually made Public on YouTube
+    # Case A: Video is already Public on YouTube
     if live_info["privacy_status"] == "public":
         published_sast = format_iso_to_sast(
             live_info["published_at"],
@@ -1169,78 +1145,27 @@ for row_number, row in enumerate(records, start=2):
         )
         print(
             f"Row {row_number} ('{row_title}', video {video_id}) is already Public on YouTube "
-            f"(publishedAt={published_sast}). Syncing sheet to 'Published' without calling publishAt."
+            f"(publishedAt={published_sast}). Syncing sheet to 'Published'."
         )
-        batch_updates = [
-            {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[published_sast]]},
-            {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Published"]]},
-        ]
-        if existing_social_post and existing_comment_status.casefold() != "posted":
-            comment_result = post_youtube_comment(video_id, existing_social_post)
-            batch_updates.append(
-                {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
-            )
-        if row_category and not existing_playlist_status.casefold().startswith("added:"):
-            playlist_result = assign_video_to_category_playlist(video_id, row_category)
-            batch_updates.append(
-                {"range": gspread.utils.rowcol_to_a1(row_number, PLAYLIST_STATUS_COL), "values": [[playlist_result]]}
-            )
-        sheets_call_with_retry(sheet.batch_update, batch_updates)
-        print(f"Row {row_number} ('{row_title}') synced as Published.")
-
-        try:
-            create_shorts_spinoff_micro_seed(
-                parent_row_number=row_number,
-                parent_row=row,
-                parent_youtube_url=canonical_yt_url,
-                parent_scheduled_iso=published_sast,
-            )
-        except Exception as spinoff_err:
-            print(f"WARNING: Row {row_number} synced as Published, but Micro-Seed Shorts spinoff failed: {spinoff_err}")
-
-        sys.exit(0)
-
-    # Case B: Video is still Unlisted or Private -> Schedule it via publishAt
-    scheduled_at = ensure_future_sast_iso(existing_sched)
-    print(f"Scheduling approved row {row_number} ('{row_title}'), video {video_id}, for {scheduled_at}.")
-
-    try:
+    else:
+        # Case B: Video is Unlisted or Private -> Make Public immediately
+        print(f"Publishing approved row {row_number} ('{row_title}'), video {video_id}, immediately as Public.")
         youtube.videos().update(
             part="status",
             body={
                 "id": video_id,
                 "status": {
-                    "privacyStatus": "private",
-                    "publishAt": scheduled_at,
+                    "privacyStatus": "public",
                     "selfDeclaredMadeForKids": False,
                     "embeddable": True,
                 },
             },
         ).execute()
-        final_status = "Scheduled"
-        final_date = scheduled_at
-    except HttpError as exc:
-        err_text = str(exc)
-        if "invalidPublishAt" in err_text:
-            recheck = get_youtube_video_details(video_id)
-            if recheck and recheck["privacy_status"] == "public":
-                final_status = "Published"
-                final_date = format_iso_to_sast(
-                    recheck["published_at"],
-                    fallback_iso=existing_sched or datetime.now(SAST_TZ).isoformat(timespec="seconds"),
-                )
-                print(
-                    f"YouTube reported invalidPublishAt because video {video_id} ('{recheck['yt_title']}') "
-                    f"is already Public. Updating Row {row_number} to '{final_status}' ({final_date})."
-                )
-            else:
-                raise
-        else:
-            raise
+        published_sast = datetime.now(SAST_TZ).isoformat(timespec="seconds")
 
     batch_updates = [
-        {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[final_date]]},
-        {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [[final_status]]},
+        {"range": gspread.utils.rowcol_to_a1(row_number, SCHEDULE_COL), "values": [[published_sast]]},
+        {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Published"]]},
     ]
 
     if existing_social_post and existing_comment_status.casefold() != "posted":
@@ -1256,17 +1181,17 @@ for row_number, row in enumerate(records, start=2):
         )
 
     sheets_call_with_retry(sheet.batch_update, batch_updates)
-    print(f"Row {row_number} ('{row_title}') successfully updated to {final_status}.")
+    print(f"Row {row_number} ('{row_title}') is now Public on YouTube and marked 'Published' ({published_sast}).")
 
     try:
         create_shorts_spinoff_micro_seed(
             parent_row_number=row_number,
             parent_row=row,
             parent_youtube_url=canonical_yt_url,
-            parent_scheduled_iso=final_date,
+            parent_scheduled_iso=published_sast,
         )
     except Exception as spinoff_err:
-        print(f"WARNING: Row {row_number} scheduled, but Micro-Seed Shorts spinoff failed: {spinoff_err}")
+        print(f"WARNING: Row {row_number} published, but Micro-Seed Shorts spinoff failed: {spinoff_err}")
 
     sys.exit(0)
 
