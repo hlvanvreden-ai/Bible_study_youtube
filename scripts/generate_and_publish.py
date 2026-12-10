@@ -370,7 +370,8 @@ PLAYLIST_STATUS_COL = ensure_column("Playlist Status")
 MIX_LEVEL_COL = ensure_column("Mix Level")
 SPINOFF_STATUS_COL = ensure_column("Spinoff Status")
 
-records = sheet.get_all_records()
+valid_headers = [str(h).strip() for h in headers if str(h).strip()]
+records = sheets_call_with_retry(sheet.get_all_records, expected_headers=valid_headers)
 drive_service = build("drive", "v3", credentials=sheets_creds)
 yt_creds = UserCredentials.from_authorized_user_info(YOUTUBE_TOKEN_INFO)
 youtube = build("youtube", "v3", credentials=yt_creds)
