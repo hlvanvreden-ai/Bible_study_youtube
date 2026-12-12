@@ -2589,4 +2589,3 @@ if not rendered_is_short:
             f"WARNING: Devotional Row {target_row} succeeded, but immediate Micro-Seed Short "
             f"generation/render encountered an error: {child_exc}"
         )
-```[cite: 1]
