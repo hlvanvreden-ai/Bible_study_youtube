@@ -1709,7 +1709,7 @@ def build_animated_slide_clips(
 def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_path="", theme_name="navy_gold"):
     """
     Renders a high-contrast 1280x720 YouTube thumbnail (< 2MB JPEG) using Pillow,
-    combining the downloaded Drive background, a dark radial vignette, a 3-5 word
+    combining the downloaded Drive background, a dark radial vignette, a 3-4 word
     hook, and a scripture reference badge.
     """
     width, height = 1280, 720
@@ -2147,52 +2147,65 @@ def render_and_stage_row(target_row, study):
         asset_kind="audio",
     )
 
-    # Generate multi-slide storyboard, script, thumbnail hook & social post with Gemini
+    # Generate multi-slide storyboard, high-CTR title/hook & social post with Gemini
     parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
     parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
 
     length_guidance = (
         "45 to 55 seconds, approximately 115-135 words across 2 slides."
-        if is_short else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
+        if is_short
+        else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
     )
     slide_count_guidance = (
-        "2 distinct slides (1: Hook & Anchor Verse, 2: Core Takeaway & Prayer)"
+        "2 distinct slides (1: Tension & Anchor Verse, 2: Breakthrough & Open-Loop Call to Full Study)"
         if is_short
-        else "4 to 5 distinct slides (1: Title & Hook, 2: Scripture Anchor, 3: Core Teaching / Word Insight, 4: Daily Application, 5: Closing Prayer)"
+        else "4 to 5 distinct slides (1: Relatable Tension & Hook, 2: Scripture Anchor, 3: Core Truth / Word Insight, 4: Daily Application, 5: Closing Prayer)"
     )
     slide_breakdown_line = (
         f"Optional slide breakdown guidance: {slide_breakdown}\n"
         if slide_breakdown
         else ""
     )
+    format_title_guidance = (
+        "Write a punchy, curiosity-driven Shorts title under 60 characters focusing on one surprising biblical insight + Scripture (e.g., 'Why God Delays Answering | Psalm 62')."
+        if is_short
+        else (
+            "Write a high-CTR YouTube title (55 to 72 characters) that speaks directly to a relatable human struggle, "
+            "emotional weight, or spiritual question people actually search for, followed by ' | [Primary Scripture]'. "
+            "NEVER use dry, academic, or textbook phrasing (avoid words like 'Framework', 'Methodology', 'Overview', 'Analysis', or 'The Process of'). "
+            "Examples of strong titles: 'Why Overthinking Keeps You Stuck | 1 Cor 3:19', "
+            "'When God Feels Silent in the Storm | Psalm 62', 'How to Break Spiritual Exhaustion | Matthew 11:28'."
+        )
+    )
     short_related_cta_line = (
-        "- Because this Short links to a full devotional via the YouTube Shorts Related Video button, "
-        "end the final slide's narration with a brief, natural invitation to tap the related video link below "
+        "* Because this Short links to a full devotional via the YouTube Shorts Related Video button, "
+        "end the final slide's narration with a brief, natural open-loop invitation to tap the related video link below "
         "to watch the full study (never read a raw URL aloud or tell viewers to click a description link).\n"
         if (is_short and parent_study_url)
         else ""
     )
 
     prompt = f"""
-You are a reverent, Christ-centred Bible teacher creating a {video_format} devotional.
-Write a cohesive, warm spoken script based only on the Bible study supplied below.
+You are a reverent, Christ-centred Bible teacher and YouTube strategist creating a {video_format} devotional.
+Write a cohesive, warm spoken script and high-CTR packaging based only on the Bible study supplied below.
 
 Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
 {slide_breakdown_line}Target length: {length_guidance}
 
 Requirements:
-- slides must be a JSON array of {slide_count_guidance}. Each slide object must contain:
+* youtube_title: {format_title_guidance}
+* thumbnail_hook: A bold, high-contrast 3 to 4 word UPPERCASE hook for the YouTube thumbnail with NO trailing punctuation. It must create emotional tension, contrast, or curiosity and MUST NOT repeat the exact words of youtube_title (e.g., 'SILENCE IS NOT ABSENCE', 'STOP FIGHTING ALONE', 'THE HIDDEN TRAP', 'PEACE IN CHAOS').
+* youtube_description: Open the first 2 sentences with a compelling, searchable summary of the real-life struggle and biblical answer (using natural search phrases people type into YouTube), followed by the Scripture references and a short closing prayer.
+* card_subtitle: A concise 1-2 sentence takeaway or anchor verse, under 28 words.
+* slides: A JSON array of {slide_count_guidance}. Each slide object must contain:
   * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
   * "heading": clear, bold slide title (3 to 8 words)
   * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
-  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown)
-{short_related_cta_line}- Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
-- card_subtitle must be a concise 1-2 sentence takeaway or anchor verse, under 28 words.
-- thumbnail_hook must be a bold, high-contrast 3 to 5 word uppercase hook for the YouTube thumbnail (e.g., STOP FEARING THE STORM or GOD'S HIDDEN PROMISE) with no trailing punctuation.
-- social_post must be a thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
-- Preserve the study's theological meaning and Scripture references. Do not invent quotations
+  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1, open immediately with the core tension or question in the first sentence—no generic channel greetings.
+{short_related_cta_line}* Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
+* social_post: A thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
+* Preserve the study's theological meaning and Scripture references. Do not invent quotations
   or claim that a paraphrase is a direct Bible quotation.
-- Create a suitable YouTube title and a helpful description.
 
 Study title: {study_title}
 Category: {study_category}
@@ -2202,17 +2215,17 @@ Detailed notes: {study_details}
 
 Return only valid JSON:
 {{
-  "youtube_title": "Compelling title | Scripture Study",
-  "youtube_description": "YouTube description with Scripture references and prayer",
+  "youtube_title": "Relatable Struggle or Curiosity Hook | Scripture",
+  "youtube_description": "Search-friendly 2-sentence hook answering the viewer's struggle.\\n\\nScripture references and closing prayer.",
   "card_subtitle": "Short anchor Scripture or takeaway",
-  "thumbnail_hook": "3 TO 5 WORD HOOK",
+  "thumbnail_hook": "3 TO 4 WORD HOOK",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
   "slides": [
     {{
       "kicker": "TODAY'S FOCUS",
       "heading": "Slide 1 Heading",
       "body": "Concise 1-2 sentence takeaway or anchor verse.",
-      "narration": "Paragraph 1 opening hook."
+      "narration": "Paragraph 1 immediate hook into the tension."
     }},
     {{
       "kicker": "SCRIPTURE ANCHOR",
@@ -2221,7 +2234,7 @@ Return only valid JSON:
       "narration": "Paragraph 2 Scripture insight."
     }}
   ],
-  "narration": "Paragraph 1 opening hook.\\n\\nParagraph 2 Scripture insight."
+  "narration": "Paragraph 1 immediate hook into the tension.\\n\\nParagraph 2 Scripture insight."
 }}
 """
 
@@ -2264,9 +2277,12 @@ Return only valid JSON:
         narration = "\n\n".join(slide_narrations)
 
     raw_hook = str(script_data.get("thumbnail_hook") or "").strip().upper().rstrip(".!?:;,")
-    if not raw_hook or len(raw_hook.split()) > 6:
-        raw_hook = " ".join(study_title.upper().split()[:4]) or "BIBLE STUDY"
-    thumbnail_hook = raw_hook
+    hook_words = raw_hook.split()
+    if not hook_words:
+        hook_words = study_title.upper().split()[:4] or ["BIBLE", "STUDY"]
+    elif len(hook_words) > 4:
+        hook_words = hook_words[:4]
+    thumbnail_hook = " ".join(hook_words)
 
     social_post_body = str(script_data.get("social_post") or "").strip()
     if not social_post_body:
@@ -2573,3 +2589,4 @@ if not rendered_is_short:
             f"WARNING: Devotional Row {target_row} succeeded, but immediate Micro-Seed Short "
             f"generation/render encountered an error: {child_exc}"
         )
+```[cite: 1]
