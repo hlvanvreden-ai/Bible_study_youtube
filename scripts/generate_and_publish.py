@@ -378,6 +378,149 @@ youtube = build("youtube", "v3", credentials=yt_creds)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
+DEFAULT_TAG_LIBRARY = [
+    ("Voice", "The Unseen & Consciousness"),
+    ("Supernatural", "The Unseen & Consciousness"),
+    ("The Unseen Things", "The Unseen & Consciousness"),
+    ("Unseen Realm", "The Unseen & Consciousness"),
+    ("Invisible World", "The Unseen & Consciousness"),
+    ("Higher Consciousness", "The Unseen & Consciousness"),
+    ("Spiritual Awakening", "The Unseen & Consciousness"),
+    ("Spiritual Realm", "The Unseen & Consciousness"),
+    ("Beyond The Physical", "The Unseen & Consciousness"),
+    ("Truth vs Deception", "The Unseen & Consciousness"),
+    ("Discernment", "The Unseen & Consciousness"),
+    ("Inner Voice", "The Unseen & Consciousness"),
+    ("Inner Peace", "Mindset, Peace & Mental Clarity"),
+    ("Quiet The Mind", "Mindset, Peace & Mental Clarity"),
+    ("Overthinking", "Mindset, Peace & Mental Clarity"),
+    ("Mental Clarity", "Mindset, Peace & Mental Clarity"),
+    ("Emotional Maturity", "Mindset, Peace & Mental Clarity"),
+    ("Self Control", "Mindset, Peace & Mental Clarity"),
+    ("Breaking Anxiety", "Mindset, Peace & Mental Clarity"),
+    ("Calm In Chaos", "Mindset, Peace & Mental Clarity"),
+    ("Stillness", "Mindset, Peace & Mental Clarity"),
+    ("Peace Of Mind", "Mindset, Peace & Mental Clarity"),
+    ("Mindset Shift", "Mindset, Peace & Mental Clarity"),
+    ("Renewing Your Mind", "Mindset, Peace & Mental Clarity"),
+    ("Inner Healing", "Identity, Healing & Transformation"),
+    ("Personal Transformation", "Identity, Healing & Transformation"),
+    ("Finding Purpose", "Identity, Healing & Transformation"),
+    ("True Identity", "Identity, Healing & Transformation"),
+    ("Letting Go", "Identity, Healing & Transformation"),
+    ("Breaking Free", "Identity, Healing & Transformation"),
+    ("Overcoming Fear", "Identity, Healing & Transformation"),
+    ("Spiritual Growth", "Identity, Healing & Transformation"),
+    ("Higher Purpose", "Identity, Healing & Transformation"),
+    ("Deep Wisdom", "Identity, Healing & Transformation"),
+    ("Living Water", "Identity, Healing & Transformation"),
+    ("Light In Darkness", "Identity, Healing & Transformation"),
+]
+
+_TAG_LIBRARY_CACHE = None
+
+
+def load_tag_library():
+    """
+    Load the approved discovery tag database from the 'TagLibrary' worksheet
+    (Column A: Tag, Column B: Theme / Category), falling back to DEFAULT_TAG_LIBRARY
+    if the sheet tab does not exist or has no rows yet.
+    Returns a list of (canonical_tag, theme_str) tuples.
+    """
+    global _TAG_LIBRARY_CACHE
+    if _TAG_LIBRARY_CACHE is not None:
+        return _TAG_LIBRARY_CACHE
+
+    loaded = []
+    seen = set()
+    try:
+        tag_ws = spreadsheet.worksheet("TagLibrary")
+        rows = sheets_call_with_retry(tag_ws.get_all_values)
+        for row_idx, row in enumerate(rows):
+            if not row:
+                continue
+            raw_tag = str(row[0] or "").strip()
+            raw_theme = str(row[1] or "").strip() if len(row) > 1 else ""
+            if row_idx == 0 and raw_tag.casefold() in ("tag", "tags", "keyword", "keywords"):
+                continue
+            clean_tag = re.sub(r"[^A-Za-z0-9 '&-]", "", raw_tag).strip()
+            if not clean_tag or len(clean_tag) > 30:
+                continue
+            key = clean_tag.casefold()
+            if key not in seen:
+                seen.add(key)
+                loaded.append((clean_tag, raw_theme))
+        if loaded:
+            print(f"Loaded {len(loaded)} approved tags from 'TagLibrary' worksheet.")
+    except gspread.WorksheetNotFound:
+        print("NOTE: 'TagLibrary' worksheet not found; using built-in universal tag library.")
+    except Exception as exc:
+        print(f"WARNING: Could not read 'TagLibrary' worksheet ({exc}); using built-in universal tag library.")
+
+    if not loaded:
+        loaded = list(DEFAULT_TAG_LIBRARY)
+
+    _TAG_LIBRARY_CACHE = loaded
+    return _TAG_LIBRARY_CACHE
+
+
+def select_tags_from_library(raw_selected_tags, study_text, max_tags=14, max_total_chars=460):
+    """
+    Match Gemini's selected tags strictly against the 'TagLibrary' database (preserving
+    exact canonical spelling), fill any remaining slots by keyword relevance against
+    the study text, and enforce YouTube's 500-character combined tag limit.
+    """
+    library = load_tag_library()
+    canonical_by_fold = {tag.casefold(): tag for tag, _ in library}
+
+    chosen = []
+    seen = set()
+
+    def try_add(candidate):
+        key = str(candidate or "").strip().casefold()
+        if not key or key in seen or key not in canonical_by_fold:
+            return False
+        canonical = canonical_by_fold[key]
+        # Account for YouTube's comma/quote overhead per tag
+        current_chars = sum(len(t) + 2 for t in chosen)
+        if current_chars + len(canonical) + 2 > max_total_chars:
+            return False
+        seen.add(key)
+        chosen.append(canonical)
+        return True
+
+    # 1. Prioritize Gemini's semantic picks that exist in TagLibrary
+    if isinstance(raw_selected_tags, list):
+        for item in raw_selected_tags:
+            if len(chosen) >= max_tags:
+                break
+            try_add(item)
+
+    # 2. Score remaining TagLibrary entries by overlap with study title/summary/details/theme
+    if len(chosen) < max_tags:
+        haystack = str(study_text or "").casefold()
+        hay_words = set(re.findall(r"[a-z]+", haystack))
+        scored = []
+        for idx, (tag, theme) in enumerate(library):
+            if tag.casefold() in seen:
+                continue
+            score = 0
+            if tag.casefold() in haystack:
+                score += 10
+            tag_words = [w for w in re.findall(r"[a-z]+", tag.casefold()) if len(w) >= 4]
+            score += sum(3 for w in tag_words if w in hay_words)
+            theme_words = [w for w in re.findall(r"[a-z]+", theme.casefold()) if len(w) >= 4]
+            score += sum(1 for w in theme_words if w in hay_words)
+            scored.append((score, -idx, tag))
+        scored.sort(reverse=True)
+        for _, _, tag in scored:
+            if len(chosen) >= max_tags:
+                break
+            try_add(tag)
+
+    return chosen
+
+
 def discover_available_flash_models():
     discovered = []
     try:
@@ -2148,9 +2291,14 @@ def render_and_stage_row(target_row, study):
         asset_kind="audio",
     )
 
-    # Generate multi-slide storyboard, high-CTR title/hook, broad discovery tags & social post with Gemini
+    # Generate multi-slide storyboard, high-CTR title/hook, TagLibrary tags & social post with Gemini
     parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
     parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
+
+    tag_library_entries = load_tag_library()
+    approved_tag_names = [tag for tag, _ in tag_library_entries]
+    approved_tags_csv = ", ".join(f'"{t}"' for t in approved_tag_names)
+    sample_json_tags = json.dumps(approved_tag_names[:6])
 
     length_guidance = (
         "45 to 55 seconds, approximately 115-135 words across 2 slides."
@@ -2193,11 +2341,14 @@ Write a cohesive, warm spoken script and high-CTR packaging based only on the Bi
 Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
 {slide_breakdown_line}Target length: {length_guidance}
 
+Approved TagLibrary Database (choose ONLY from this exact list):
+[{approved_tags_csv}]
+
 Requirements:
 * youtube_title: {format_title_guidance}
 * thumbnail_hook: A bold, high-contrast 3 to 4 word UPPERCASE hook for the YouTube thumbnail with NO trailing punctuation. It must create emotional tension, contrast, or curiosity and MUST NOT repeat the exact words of youtube_title (e.g., 'SILENCE IS NOT ABSENCE', 'STOP FIGHTING ALONE', 'THE HIDDEN TRAP', 'PEACE IN CHAOS').
 * youtube_description: Open the first 2 sentences with a compelling, searchable summary of the real-life struggle and biblical answer (using natural search phrases people type into YouTube), followed by the Scripture references and a short closing prayer.
-* youtube_tags: A JSON array of 10 to 14 broad, high-discovery YouTube tags (strings, max 30 chars each) representing the overarching spiritual, psychological, and supernatural themes of the study rather than narrow Bible verse citations. NEVER include specific chapter-and-verse numbers (no 'Psalm 95:9' or 'John 7:38'). Mix broad 1-2 word discovery concepts with relatable spiritual themes (e.g., ["Voice", "Supernatural", "The Unseen Things", "Hearing God's Voice", "Spiritual Realm", "Holy Spirit", "Spiritual Awakening", "Living Water", "Inner Peace", "Faith", "Christian Living", "Bible Study"]).
+* youtube_tags: A JSON array of 10 to 14 tags chosen EXCLUSIVELY from the Approved TagLibrary Database list above that best fit the themes of this study. Copy the exact tag strings verbatim—do NOT invent new tags or include verse numbers.
 * card_subtitle: A concise 1-2 sentence takeaway or anchor verse, under 28 words.
 * slides: A JSON array of {slide_count_guidance}. Each slide object must contain:
   * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
@@ -2219,7 +2370,7 @@ Return only valid JSON:
 {{
   "youtube_title": "Relatable Struggle or Curiosity Hook | Scripture",
   "youtube_description": "Search-friendly 2-sentence hook answering the viewer's struggle.\\n\\nScripture references and closing prayer.",
-  "youtube_tags": ["Voice", "Supernatural", "The Unseen Things", "Hearing God's Voice", "Spiritual Growth", "Bible Study"],
+  "youtube_tags": {sample_json_tags},
   "card_subtitle": "Short anchor Scripture or takeaway",
   "thumbnail_hook": "3 TO 4 WORD HOOK",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
@@ -2443,36 +2594,15 @@ Return only valid JSON:
         if "0:00" not in youtube_description:
             youtube_description = f"{youtube_description}\n\n{chapters_block}"
 
-    # Extract broad, high-discovery YouTube tags (filtering out narrow chapter:verse citations)
-    raw_tags = script_data.get("youtube_tags")
-    clean_tags = []
-    if isinstance(raw_tags, list):
-        for t in raw_tags:
-            tag_str = re.sub(r"[^A-Za-z0-9 '&-]", "", str(t or "")).strip()
-            if (
-                tag_str
-                and not re.search(r"\d", tag_str)
-                and len(tag_str) <= 30
-                and tag_str.casefold() not in {x.casefold() for x in clean_tags}
-            ):
-                clean_tags.append(tag_str)
-    for fallback_tag in [
-        study_category,
-        "Supernatural",
-        "The Unseen Things",
-        "Spiritual Growth",
-        "Hearing God's Voice",
-        "Christian Living",
-        "Bible Study",
-    ]:
-        if (
-            fallback_tag
-            and len(fallback_tag) <= 30
-            and fallback_tag.casefold() not in {x.casefold() for x in clean_tags}
-        ):
-            clean_tags.append(fallback_tag)
-    final_tags = clean_tags[:15]
-    print(f"Prepared {len(final_tags)} broad discovery YouTube tags: {final_tags}")
+    # Match selected tags strictly against the 'TagLibrary' database
+    study_context_blob = f"{study_title} {study_summary} {study_details} {study_category}"
+    final_tags = select_tags_from_library(
+        raw_selected_tags=script_data.get("youtube_tags"),
+        study_text=study_context_blob,
+        max_tags=14,
+        max_total_chars=460,
+    )
+    print(f"Selected {len(final_tags)} TagLibrary tags: {final_tags}")
 
     # Upload to YouTube as Unlisted for review, set thumbnail, playlist & comment
     video_body = {
