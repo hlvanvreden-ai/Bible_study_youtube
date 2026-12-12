@@ -1264,7 +1264,8 @@ def normalize_storyboard_slides(
     is_short_video=False,
 ):
     """
-    Validate and normalize Gemini's multi-slide list, falling back gracefully to
+    Validate and normalize Gemini's multi-slide list, preserving Gemini's
+    tension-led Slide 1 heading when provided and falling back gracefully to
     paragraph-based slides so multi-slide rendering never crashes on malformed JSON.
     """
     paragraphs = [
@@ -2147,7 +2148,7 @@ def render_and_stage_row(target_row, study):
         asset_kind="audio",
     )
 
-    # Generate multi-slide storyboard, high-CTR title/hook & social post with Gemini
+    # Generate multi-slide storyboard, high-CTR title/hook, search tags & social post with Gemini
     parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
     parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
 
@@ -2196,10 +2197,11 @@ Requirements:
 * youtube_title: {format_title_guidance}
 * thumbnail_hook: A bold, high-contrast 3 to 4 word UPPERCASE hook for the YouTube thumbnail with NO trailing punctuation. It must create emotional tension, contrast, or curiosity and MUST NOT repeat the exact words of youtube_title (e.g., 'SILENCE IS NOT ABSENCE', 'STOP FIGHTING ALONE', 'THE HIDDEN TRAP', 'PEACE IN CHAOS').
 * youtube_description: Open the first 2 sentences with a compelling, searchable summary of the real-life struggle and biblical answer (using natural search phrases people type into YouTube), followed by the Scripture references and a short closing prayer.
+* youtube_tags: A JSON array of 10 to 14 specific, high-intent YouTube search tags (strings, max 30 chars each) combining the primary Scripture references, Hebrew/Greek keywords if present, the real-life struggle addressed, and category terms (e.g. ["Psalm 119 25", "spiritual renewal", "overcoming spiritual dryness", "new birth in Christ", "Identity and Rebirth", "daily bible study"]).
 * card_subtitle: A concise 1-2 sentence takeaway or anchor verse, under 28 words.
 * slides: A JSON array of {slide_count_guidance}. Each slide object must contain:
   * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
-  * "heading": clear, bold slide title (3 to 8 words)
+  * "heading": clear, bold slide title (3 to 8 words). On Slide 1, write a compelling, tension-led hook heading that matches the emotional promise of youtube_title rather than a dry academic title.
   * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
   * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1, open immediately with the core tension or question in the first sentence—no generic channel greetings.
 {short_related_cta_line}* Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
@@ -2217,13 +2219,14 @@ Return only valid JSON:
 {{
   "youtube_title": "Relatable Struggle or Curiosity Hook | Scripture",
   "youtube_description": "Search-friendly 2-sentence hook answering the viewer's struggle.\\n\\nScripture references and closing prayer.",
+  "youtube_tags": ["Primary Scripture", "Core Struggle Keyword", "Biblical Theme", "Daily Bible Study"],
   "card_subtitle": "Short anchor Scripture or takeaway",
   "thumbnail_hook": "3 TO 4 WORD HOOK",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
   "slides": [
     {{
       "kicker": "TODAY'S FOCUS",
-      "heading": "Slide 1 Heading",
+      "heading": "Slide 1 Tension-Led Hook Heading",
       "body": "Concise 1-2 sentence takeaway or anchor verse.",
       "narration": "Paragraph 1 immediate hook into the tension."
     }},
@@ -2422,6 +2425,38 @@ Return only valid JSON:
     if not os.path.isfile(video_path) or os.path.getsize(video_path) < 10_000:
         raise RuntimeError("Video render did not produce a valid MP4 file.")
 
+    # Build exact 0:00 YouTube Chapters from actual rendered slide durations
+    crossfade_sec = 0.75 if (len(slides_data) > 1 and duration > len(slides_data) * 2.5) else 0.0
+    slide_durations = compute_slide_durations(
+        slides_data, word_timings, duration, crossfade_sec=crossfade_sec
+    )
+    if not is_short and len(slides_data) >= 3:
+        chapter_lines = ["⏱️ Chapters:"]
+        cursor_sec = 0.0
+        for idx, (s_info, s_dur) in enumerate(zip(slides_data, slide_durations)):
+            mins = int(cursor_sec) // 60
+            secs = int(cursor_sec) % 60
+            chapter_label = str(s_info.get("heading") or s_info.get("kicker") or f"Part {idx + 1}").strip()
+            chapter_lines.append(f"{mins}:{secs:02d} {chapter_label}")
+            cursor_sec += max(0.0, s_dur - (crossfade_sec if idx > 0 else 0.0))
+        chapters_block = "\n".join(chapter_lines)
+        if "0:00" not in youtube_description:
+            youtube_description = f"{youtube_description}\n\n{chapters_block}"
+
+    # Extract study-specific YouTube tags with clean fallback
+    raw_tags = script_data.get("youtube_tags")
+    clean_tags = []
+    if isinstance(raw_tags, list):
+        for t in raw_tags:
+            tag_str = re.sub(r"[^A-Za-z0-9 :'&-]", "", str(t or "")).strip()
+            if tag_str and len(tag_str) <= 30 and tag_str.casefold() not in {x.casefold() for x in clean_tags}:
+                clean_tags.append(tag_str)
+    for fallback_tag in [study_category, study_scripture.split(",")[0].strip(), "Bible Study", "Christian Devotional", "Scripture"]:
+        if fallback_tag and len(fallback_tag) <= 30 and fallback_tag.casefold() not in {x.casefold() for x in clean_tags}:
+            clean_tags.append(fallback_tag)
+    final_tags = clean_tags[:15]
+    print(f"Prepared {len(final_tags)} YouTube search tags: {final_tags}")
+
     # Upload to YouTube as Unlisted for review, set thumbnail, playlist & comment
     video_body = {
         "snippet": {
@@ -2429,7 +2464,7 @@ Return only valid JSON:
             "description": youtube_description,
             "categoryId": "22",
             "defaultLanguage": "en",
-            "tags": ["Bible Study", "Christian Devotional", "Scripture", "Prayer"],
+            "tags": final_tags,
         },
         "status": {
             "privacyStatus": "unlisted",
