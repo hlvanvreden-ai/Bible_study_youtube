@@ -2148,7 +2148,7 @@ def render_and_stage_row(target_row, study):
         asset_kind="audio",
     )
 
-    # Generate multi-slide storyboard, high-CTR title/hook, search tags & social post with Gemini
+    # Generate multi-slide storyboard, high-CTR title/hook, broad discovery tags & social post with Gemini
     parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
     parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
 
@@ -2197,7 +2197,7 @@ Requirements:
 * youtube_title: {format_title_guidance}
 * thumbnail_hook: A bold, high-contrast 3 to 4 word UPPERCASE hook for the YouTube thumbnail with NO trailing punctuation. It must create emotional tension, contrast, or curiosity and MUST NOT repeat the exact words of youtube_title (e.g., 'SILENCE IS NOT ABSENCE', 'STOP FIGHTING ALONE', 'THE HIDDEN TRAP', 'PEACE IN CHAOS').
 * youtube_description: Open the first 2 sentences with a compelling, searchable summary of the real-life struggle and biblical answer (using natural search phrases people type into YouTube), followed by the Scripture references and a short closing prayer.
-* youtube_tags: A JSON array of 10 to 14 specific, high-intent YouTube search tags (strings, max 30 chars each) combining the primary Scripture references, Hebrew/Greek keywords if present, the real-life struggle addressed, and category terms (e.g. ["Psalm 119 25", "spiritual renewal", "overcoming spiritual dryness", "new birth in Christ", "Identity and Rebirth", "daily bible study"]).
+* youtube_tags: A JSON array of 10 to 14 broad, high-discovery YouTube tags (strings, max 30 chars each) representing the overarching spiritual, psychological, and supernatural themes of the study rather than narrow Bible verse citations. NEVER include specific chapter-and-verse numbers (no 'Psalm 95:9' or 'John 7:38'). Mix broad 1-2 word discovery concepts with relatable spiritual themes (e.g., ["Voice", "Supernatural", "The Unseen Things", "Hearing God's Voice", "Spiritual Realm", "Holy Spirit", "Spiritual Awakening", "Living Water", "Inner Peace", "Faith", "Christian Living", "Bible Study"]).
 * card_subtitle: A concise 1-2 sentence takeaway or anchor verse, under 28 words.
 * slides: A JSON array of {slide_count_guidance}. Each slide object must contain:
   * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
@@ -2219,7 +2219,7 @@ Return only valid JSON:
 {{
   "youtube_title": "Relatable Struggle or Curiosity Hook | Scripture",
   "youtube_description": "Search-friendly 2-sentence hook answering the viewer's struggle.\\n\\nScripture references and closing prayer.",
-  "youtube_tags": ["Primary Scripture", "Core Struggle Keyword", "Biblical Theme", "Daily Bible Study"],
+  "youtube_tags": ["Voice", "Supernatural", "The Unseen Things", "Hearing God's Voice", "Spiritual Growth", "Bible Study"],
   "card_subtitle": "Short anchor Scripture or takeaway",
   "thumbnail_hook": "3 TO 4 WORD HOOK",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
@@ -2443,19 +2443,36 @@ Return only valid JSON:
         if "0:00" not in youtube_description:
             youtube_description = f"{youtube_description}\n\n{chapters_block}"
 
-    # Extract study-specific YouTube tags with clean fallback
+    # Extract broad, high-discovery YouTube tags (filtering out narrow chapter:verse citations)
     raw_tags = script_data.get("youtube_tags")
     clean_tags = []
     if isinstance(raw_tags, list):
         for t in raw_tags:
-            tag_str = re.sub(r"[^A-Za-z0-9 :'&-]", "", str(t or "")).strip()
-            if tag_str and len(tag_str) <= 30 and tag_str.casefold() not in {x.casefold() for x in clean_tags}:
+            tag_str = re.sub(r"[^A-Za-z0-9 '&-]", "", str(t or "")).strip()
+            if (
+                tag_str
+                and not re.search(r"\d", tag_str)
+                and len(tag_str) <= 30
+                and tag_str.casefold() not in {x.casefold() for x in clean_tags}
+            ):
                 clean_tags.append(tag_str)
-    for fallback_tag in [study_category, study_scripture.split(",")[0].strip(), "Bible Study", "Christian Devotional", "Scripture"]:
-        if fallback_tag and len(fallback_tag) <= 30 and fallback_tag.casefold() not in {x.casefold() for x in clean_tags}:
+    for fallback_tag in [
+        study_category,
+        "Supernatural",
+        "The Unseen Things",
+        "Spiritual Growth",
+        "Hearing God's Voice",
+        "Christian Living",
+        "Bible Study",
+    ]:
+        if (
+            fallback_tag
+            and len(fallback_tag) <= 30
+            and fallback_tag.casefold() not in {x.casefold() for x in clean_tags}
+        ):
             clean_tags.append(fallback_tag)
     final_tags = clean_tags[:15]
-    print(f"Prepared {len(final_tags)} YouTube search tags: {final_tags}")
+    print(f"Prepared {len(final_tags)} broad discovery YouTube tags: {final_tags}")
 
     # Upload to YouTube as Unlisted for review, set thumbnail, playlist & comment
     video_body = {
