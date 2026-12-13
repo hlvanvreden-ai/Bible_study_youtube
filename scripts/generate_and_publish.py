@@ -682,6 +682,104 @@ def find_parent_study_title(parent_url):
     return ""
 
 
+def find_related_devotional_for_continue_study(current_row_number, category_name, exclude_video_id=""):
+    """
+    Find the most recently published (or pending-review) full-length Devotional
+    in the same Category (or overall channel fallback) to link in 'Continue the Study'.
+    Returns (display_title, canonical_watch_url) or ('', '').
+    """
+    target_cat = str(category_name or "").strip().casefold()
+    same_cat_published = []
+    same_cat_pending = []
+    any_published = []
+
+    for row_idx, rec in enumerate(records, start=2):
+        if row_idx == current_row_number:
+            continue
+        fmt = str(value_from_row(rec, "Video Format", default="Devotional")).strip().casefold()
+        if "short" in fmt:
+            continue
+        url = str(value_from_row(rec, "YouTube URL")).strip()
+        vid = youtube_video_id(url)
+        if not vid or (exclude_video_id and vid == exclude_video_id):
+            continue
+
+        status = str(value_from_row(rec, "Video Status")).strip().casefold()
+        if status not in ("published", "pending review", "review", "approved", "scheduled"):
+            continue
+
+        title = str(value_from_row(rec, "Title")).strip() or "Related Bible Study"
+        sched = str(value_from_row(rec, "Scheduled Date")).strip()
+        rec_cat = str(value_from_row(rec, "Category")).strip().casefold()
+        watch_url = f"https://www.youtube.com/watch?v={vid}"
+        entry = (sched, row_idx, title, watch_url)
+
+        if target_cat and rec_cat == target_cat:
+            if status == "published":
+                same_cat_published.append(entry)
+            else:
+                same_cat_pending.append(entry)
+        if status == "published":
+            any_published.append(entry)
+
+    for bucket in (same_cat_published, same_cat_pending, any_published):
+        if bucket:
+            bucket.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            _, _, best_title, best_url = bucket[0]
+            return best_title, best_url
+
+    return "", ""
+
+
+def format_question_first_comment(social_post_text, fallback_study_title="", continue_study_block=""):
+    """
+    Restructure a YouTube comment so the reflective discussion question appears on Line 1
+    (above the mobile 'Read more' fold), followed by the insight paragraphs and
+    the clickable 'Continue the Study' link.
+    """
+    raw = str(social_post_text or "").strip()
+    if not raw:
+        base_q = f"What stood out to you most in today's study on {fallback_study_title}?"
+        return f"{base_q}\n\n{continue_study_block}".strip() if continue_study_block else base_q
+
+    # Split trailing watch link(s) so we can place Question first, Body second, Links at bottom
+    lines = [line.strip() for line in raw.splitlines()]
+    body_lines = []
+    link_lines = []
+    for line in lines:
+        if not line:
+            body_lines.append("")
+        elif line.lower().startswith(("watch the full study:", "watch this short:", "📖 continue the study:")):
+            link_lines.append(line)
+        else:
+            body_lines.append(line)
+
+    body_text = re.sub(r"\n{3,}", "\n\n", "\n".join(body_lines)).strip()
+
+    # Locate the first reflective question sentence (ending with '?')
+    question_match = re.search(r"([^.!?\n]*\?)", body_text)
+    if question_match:
+        lead_question = question_match.group(1).strip()
+        remaining = (body_text[:question_match.start()] + " " + body_text[question_match.end():]).strip()
+        remaining = re.sub(r"[ \t]{2,}", " ", remaining)
+        remaining = re.sub(r"\n{3,}", "\n\n", remaining).strip()
+        assembled = f"💬 {lead_question}\n\n{remaining}" if remaining else f"💬 {lead_question}"
+    else:
+        assembled = body_text
+
+    footer_links = []
+    if continue_study_block:
+        footer_links.append(continue_study_block.strip())
+    for ln in link_lines:
+        if ln not in "\n".join(footer_links):
+            footer_links.append(ln)
+
+    if footer_links:
+        assembled = f"{assembled}\n\n" + "\n".join(footer_links)
+
+    return assembled.strip()
+
+
 def resolve_playlist_for_category(category_name, auto_create=True):
     """
     Resolve a Sheet Category (Column C) to (playlist_id, playlist_title).
@@ -2576,6 +2674,23 @@ Return only valid JSON:
     if not os.path.isfile(video_path) or os.path.getsize(video_path) < 10_000:
         raise RuntimeError("Video render did not produce a valid MP4 file.")
 
+    # Enhancement #1: "Continue the Study" Description Bridge (same-category Devotional auto-linker)
+    related_dev_title, related_dev_url = (
+        ("", "")
+        if is_short
+        else find_related_devotional_for_continue_study(
+            current_row_number=target_row,
+            category_name=study_category,
+        )
+    )
+    continue_study_line = ""
+    if related_dev_url:
+        cat_badge = f" ({study_category})" if study_category else ""
+        continue_study_line = f"📖 Continue the Study{cat_badge}: {related_dev_title}\n{related_dev_url}"
+        if related_dev_url not in youtube_description:
+            youtube_description = f"{youtube_description}\n\n{continue_study_line}"
+        print(f"Linked 'Continue the Study' bridge -> '{related_dev_title}' ({related_dev_url}).")
+
     # Build exact 0:00 YouTube Chapters from actual rendered slide durations
     crossfade_sec = 0.75 if (len(slides_data) > 1 and duration > len(slides_data) * 2.5) else 0.0
     slide_durations = compute_slide_durations(
@@ -2661,21 +2776,31 @@ Return only valid JSON:
             if parent_study_url in social_post_body
             else f"{social_post_body}\n\nWatch the full study: {parent_study_url}"
         )
-        comment_body = final_social_post
+        comment_body = format_question_first_comment(
+            final_social_post,
+            fallback_study_title=study_title,
+        )
     elif is_short:
         final_social_post = (
             social_post_body
             if youtube_url in social_post_body
             else f"{social_post_body}\n\nWatch this Short: {youtube_url}"
         )
-        comment_body = social_post_body
+        comment_body = format_question_first_comment(
+            social_post_body,
+            fallback_study_title=study_title,
+        )
     else:
         final_social_post = (
             social_post_body
             if youtube_url in social_post_body
             else f"{social_post_body}\n\nWatch the full study: {youtube_url}"
         )
-        comment_body = social_post_body
+        comment_body = format_question_first_comment(
+            social_post_body,
+            fallback_study_title=study_title,
+            continue_study_block=continue_study_line,
+        )
 
     comment_status = post_youtube_comment(video_id, comment_body)
 
