@@ -1452,9 +1452,9 @@ for row_number, row in enumerate(records, start=2):
 
 # --- 4. SHARED HELPERS FOR MULTI-SLIDE VIDEO, CAPTIONS, VOICE & AUDIO DUCKING ---
 VOICE_FALLBACKS = {
-    "en-ZA-LukeNeural": "en-US-AndrewNeural",
+    "en-PH-JamesNeural": "en-US-AndrewNeural",
     "en-ZA-LeahNeural": "en-US-JennyNeural",
-    "en-US-AndrewNeural": "en-ZA-LukeNeural",
+    "en-US-AndrewNeural": "en-PH-JamesNeural",
     "en-US-BrianNeural": "en-US-AndrewNeural",
     "en-US-SteffanNeural": "en-US-AndrewNeural",
     "en-CA-LiamNeural": "en-US-AndrewNeural",
@@ -1587,7 +1587,7 @@ def clean_narration(raw_text):
     return " ...\n\n".join(paragraphs)
 
 
-async def synthesize_voiceover(text, output_path, voice_name="en-ZA-LukeNeural"):
+async def synthesize_voiceover(text, output_path, voice_name="en-PH-JamesNeural"):
     """
     Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
     (in seconds) so burned-in phrase captions, slide transitions, and audio ducking stay synchronized.
@@ -2543,7 +2543,7 @@ Return only valid JSON:
         )
 
     # Synthesize voiceover & capture WordBoundary timings
-    selected_voice = voice_choice or "en-ZA-LukeNeural"
+    selected_voice = voice_choice or "en-PH-JamesNeural"
     print(f"Selected Voice Style -> voice='{selected_voice}'")
     voice_path = f"voiceover_r{target_row}.mp3"
     word_timings, cleaned_narration_text = asyncio.run(
