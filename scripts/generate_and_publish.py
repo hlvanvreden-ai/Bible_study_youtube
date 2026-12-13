@@ -154,9 +154,11 @@ def send_review_notification(
     is_short_video=False,
     parent_study_url="",
     parent_study_title="",
+    alt_title="",
+    alt_thumbnail_hook="",
     raise_on_missing_secrets=False,
 ):
-    """Send an HTML Gmail review alert with clickable video preview, Studio Related-Video helper for Shorts, 1-Click Comment Pinning, and Approve/Reject buttons."""
+    """Send an HTML Gmail review alert with clickable video preview, Studio Related-Video helper for Shorts, 1-Click Comment Pinning, A/B Title & Hook Variant B, and Approve/Reject buttons."""
     video_id = youtube_video_id(youtube_url)
     thumb_url = f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg" if video_id else ""
     studio_edit_url = f"https://studio.youtube.com/video/{video_id}/edit" if video_id else ""
@@ -243,6 +245,28 @@ def send_review_notification(
         else ""
     )
 
+    plain_ab_section = ""
+    ab_variant_block = ""
+    if alt_title or alt_thumbnail_hook:
+        safe_alt_title = html.escape(alt_title) if alt_title else "N/A"
+        safe_alt_hook = html.escape(alt_thumbnail_hook) if alt_thumbnail_hook else "N/A"
+        plain_ab_section = (
+            f"\nTitle & Thumbnail A/B Variant B (Saved in Sheet1):\n"
+            f"Alt Title: {alt_title}\n"
+            f"Alt Thumbnail Hook: {alt_thumbnail_hook}\n"
+        )
+        ab_variant_block = f"""
+        <div style="margin-top:14px;background:#291d0e;border:1px solid #f59e0b;border-radius:10px;padding:14px;">
+          <div style="font-size:11px;color:#fcd34d;font-weight:bold;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;">
+            🧪 Title &amp; Thumbnail A/B Variant B (Saved in Sheet1)
+          </div>
+          <p style="color:#fef3c7;font-size:13px;line-height:1.5;margin:0;">
+            <strong>Alt Title:</strong> {safe_alt_title}<br>
+            <strong>Alt Thumbnail Hook:</strong> <span style="font-family:monospace;background:#451a03;padding:2px 6px;border-radius:4px;">{safe_alt_hook}</span>
+          </p>
+        </div>
+        """
+
     plain_social_section = (
         f"\n4. Suggested Social Post (YouTube Comment: {comment_status or 'Saved in Sheet'}):\n{social_post.strip()}\n"
         if social_post.strip()
@@ -262,6 +286,7 @@ def send_review_notification(
         f"3. Reject:\n{reject_link}\n"
         f"{plain_related_section}"
         f"{plain_pin_section}"
+        f"{plain_ab_section}"
         f"{plain_social_section}"
     )
 
@@ -329,6 +354,7 @@ def send_review_notification(
 
       {related_video_block}
       {pin_comment_block}
+      {ab_variant_block}
       {social_block}
     </div>
     """
@@ -407,6 +433,8 @@ COMMENT_STATUS_COL = ensure_column("Comment Status")
 PLAYLIST_STATUS_COL = ensure_column("Playlist Status")
 MIX_LEVEL_COL = ensure_column("Mix Level")
 SPINOFF_STATUS_COL = ensure_column("Spinoff Status")
+ALT_TITLE_COL = ensure_column("Alt Title")
+ALT_HOOK_COL = ensure_column("Alt Thumbnail Hook")
 
 valid_headers = [str(h).strip() for h in headers if str(h).strip()]
 records = sheets_call_with_retry(sheet.get_all_records, expected_headers=valid_headers)
@@ -1470,6 +1498,8 @@ if DISPATCH_ACTION == "send_approval_notifications":
         existing_social_post = str(value_from_row(row, "Social Post")).strip()
         existing_comment_status = str(value_from_row(row, "Comment Status")).strip()
         existing_playlist_status = str(value_from_row(row, "Playlist Status")).strip()
+        existing_alt_title = str(value_from_row(row, "Alt Title")).strip()
+        existing_alt_hook = str(value_from_row(row, "Alt Thumbnail Hook")).strip()
         row_is_short = str(value_from_row(row, "Video Format")).strip().casefold() == "short"
         row_parent_url = (
             extract_first_youtube_url(
@@ -1493,6 +1523,8 @@ if DISPATCH_ACTION == "send_approval_notifications":
             is_short_video=row_is_short,
             parent_study_url=row_parent_url,
             parent_study_title=row_parent_title,
+            alt_title=existing_alt_title,
+            alt_thumbnail_hook=existing_alt_hook,
             raise_on_missing_secrets=True,
         )
         sent_count += 1
@@ -1866,8 +1898,8 @@ def render_slide_layers(
 ):
     """
     Prepare two pre-rendered layers per slide:
-    1. bg_canvas: 118% supersampled background PIL Image with per-slide atmospheric tinting
-       for clearly visible sub-pixel Ken Burns zoom & pan.
+    1. bg_canvas: supersampled background PIL Image (122% on Slide 1 hook, 118% on subsequent slides)
+       with per-slide atmospheric tinting for clearly visible sub-pixel Ken Burns zoom & pan.
     2. fg_rgba: crisp static transparent RGBA overlay for the gold border, text, and slide counter.
     """
     bg_rgb, heading_color, body_color = theme_colors
@@ -1975,11 +2007,20 @@ def render_slide_layers(
     return bg_canvas, np.array(fg_canvas, dtype=np.uint8)
 
 
-def compute_slide_durations(slides, word_events, total_video_duration, crossfade_sec=0.75):
+def compute_slide_durations(
+    slides,
+    word_events,
+    total_video_duration,
+    crossfade_sec=0.75,
+    fast_cut_hook=False,
+):
     """
     Align slide durations to spoken narration paragraphs via WordBoundary timings
     (or proportional word counts), adding crossfade overlap so total concatenated
     video duration matches total_video_duration.
+    When fast_cut_hook=True (long-form Devotionals with 3+ slides), caps Slide 1
+    to a punchy 8.0-11.0s hook window (snapping to the nearest sentence pause)
+    and redistributes the remaining runtime proportionally across Slides 2..N.
     """
     n = len(slides)
     if n <= 1:
@@ -2017,6 +2058,27 @@ def compute_slide_durations(slides, word_events, total_video_duration, crossfade
     boundaries.append(total_video_duration)
     raw_durations = [max(boundaries[i + 1] - boundaries[i], 2.5) for i in range(n)]
 
+    # Upgrade #1: Fast-Cut Slide 1 Hook Pacing (8.0s - 11.0s on Devotionals with 3+ slides)
+    if fast_cut_hook and n >= 3 and total_video_duration > 24.0:
+        hook_target = min(max(raw_durations[0], 8.0), 11.0)
+        if word_events:
+            best_hook_t = hook_target
+            best_pause = 0.22
+            for j in range(1, len(word_events)):
+                gap = word_events[j][0] - word_events[j - 1][1]
+                mid_t = word_events[j - 1][1] + (gap * 0.5)
+                if 7.8 <= mid_t <= 11.2 and gap > best_pause:
+                    best_pause = gap
+                    best_hook_t = mid_t
+            hook_target = best_hook_t
+
+        remaining_raw = sum(raw_durations[1:])
+        remaining_target = max(total_video_duration - hook_target, 2.5 * (n - 1))
+        if remaining_raw > 0:
+            raw_durations[0] = hook_target
+            for i in range(1, n):
+                raw_durations[i] = max(2.5, raw_durations[i] * (remaining_target / remaining_raw))
+
     target_sum = total_video_duration + crossfade_sec * (n - 1)
     scale = target_sum / sum(raw_durations)
     durations = [d * scale for d in raw_durations]
@@ -2026,7 +2088,7 @@ def compute_slide_durations(slides, word_events, total_video_duration, crossfade
 
 def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_duration, slide_index=0):
     """
-    Apply a clearly visible 18% sub-pixel Ken Burns zoom + gentle directional pan (BILINEAR)
+    Apply a clearly visible sub-pixel Ken Burns zoom + gentle directional pan (BILINEAR)
     to the background while keeping foreground text and borders completely locked.
     """
     hi_w, hi_h = bg_pil_img.size
@@ -2086,13 +2148,21 @@ def build_animated_slide_clips(
     theme_colors,
     is_short_video=False,
 ):
-    """Build timed smooth sub-pixel Ken Burns slides joined by gentle crossfades."""
+    """Build timed smooth sub-pixel Ken Burns slides joined by gentle crossfades (with Fast-Cut 22% zoom on Slide 1 hook)."""
     n = len(slides)
     crossfade_sec = 0.75 if (n > 1 and total_duration > n * 2.5) else 0.0
-    durations = compute_slide_durations(slides, word_events, total_duration, crossfade_sec=crossfade_sec)
+    fast_cut = (not is_short_video and n >= 3)
+    durations = compute_slide_durations(
+        slides,
+        word_events,
+        total_duration,
+        crossfade_sec=crossfade_sec,
+        fast_cut_hook=fast_cut,
+    )
 
     clips = []
     for idx, (slide_info, s_dur) in enumerate(zip(slides, durations)):
+        slide_zoom_ratio = 1.22 if (idx == 0 and fast_cut) else 1.18
         bg_pil, fg_rgba = render_slide_layers(
             slide_info=slide_info,
             slide_index=idx,
@@ -2105,7 +2175,7 @@ def build_animated_slide_clips(
             theme_colors=theme_colors,
             is_short_video=is_short_video,
             background_path=background_path,
-            zoom_margin_ratio=1.18,
+            zoom_margin_ratio=slide_zoom_ratio,
         )
         kb_clip = make_ken_burns_slide_clip(
             bg_pil_img=bg_pil,
@@ -2128,8 +2198,9 @@ def build_animated_slide_clips(
             padding=-crossfade_sec,
         ).set_duration(total_duration)
 
+    hook_mode_label = "fast-cut 22% Slide 1 hook" if fast_cut else "18% zoom+pan"
     print(
-        f"Built {len(clips)} Ken Burns slide(s) (18% zoom+pan) with {crossfade_sec:.2f}s crossfades "
+        f"Built {len(clips)} Ken Burns slide(s) ({hook_mode_label}) with {crossfade_sec:.2f}s crossfades "
         f"(durations: {[round(d, 1) for d in durations]}s)."
     )
     return combined, clips
@@ -2535,7 +2606,8 @@ def build_ducked_music_track(
 # --- 5. STAGE 1 RENDERER: RENDER, UPLOAD UNLISTED & SEND REVIEW NOTIFICATION ---
 def render_and_stage_row(target_row, study):
     """
-    Render a single study row (Devotional or Short), upload to YouTube as Unlisted,
+    Render a single study row (Devotional or Short) with Fast-Cut Slide 1 Hook Pacing,
+    generate A/B title & thumbnail variants, upload to YouTube as Unlisted,
     route to category playlist, post Question-First comment + reply seed, update Sheet1
     to Pending Review, send the Gmail review alert, and return (youtube_url, is_short).
     """
@@ -2602,7 +2674,7 @@ def render_and_stage_row(target_row, study):
     slide_count_guidance = (
         "2 distinct slides (1: Tension & Anchor Verse, 2: Breakthrough & Open-Loop Call to Full Study)"
         if is_short
-        else "4 to 5 distinct slides (1: Relatable Tension & Hook, 2: Scripture Anchor, 3: Core Truth / Word Insight, 4: Daily Application, 5: Closing Prayer & Next Study Bridge)"
+        else "4 to 5 distinct slides (1: Fast-Cut 8-11s Relatable Tension Hook, 2: Scripture Anchor, 3: Core Truth / Word Insight, 4: Daily Application, 5: Closing Prayer & Next Study Bridge)"
     )
     slide_breakdown_line = (
         f"Optional slide breakdown guidance: {slide_breakdown}\n"
@@ -2647,7 +2719,9 @@ Approved TagLibrary Database (choose ONLY from this exact list):
 
 Requirements:
 * youtube_title: {format_title_guidance}
+* alt_youtube_title: A distinct A/B test variant title (55 to 72 characters, ending with ' | [Primary Scripture]') using a different psychological angle (e.g., if youtube_title is a 'Why/When' struggle question, make alt_youtube_title a bold counter-intuitive truth or breakthrough promise).
 * thumbnail_hook: A bold, high-contrast 3 to 4 word UPPERCASE hook for the YouTube thumbnail with NO trailing punctuation. It must create emotional tension, contrast, or curiosity and MUST NOT repeat the exact words of youtube_title (e.g., 'SILENCE IS NOT ABSENCE', 'STOP FIGHTING ALONE', 'THE HIDDEN TRAP', 'PEACE IN CHAOS').
+* alt_thumbnail_hook: A distinct 3 to 4 word UPPERCASE A/B test thumbnail hook with NO trailing punctuation offering a contrasting emotional angle from thumbnail_hook (e.g., 'BEYOND HUMAN STRENGTH', 'THE KINGDOM SHIFT', 'NOT BY WILLPOWER').
 * youtube_description: Open the first 2 sentences with a compelling, searchable summary of the real-life struggle and biblical answer (using natural search phrases people type into YouTube), followed by the Scripture references and a short closing prayer.
 * youtube_tags: A JSON array of 10 to 14 tags chosen EXCLUSIVELY from the Approved TagLibrary Database list above that best fit the themes of this study. Copy the exact tag strings verbatim—do NOT invent new tags or include verse numbers.
 * card_subtitle: A concise 1-2 sentence takeaway or anchor verse, under 28 words.
@@ -2655,7 +2729,7 @@ Requirements:
   * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
   * "heading": clear, bold slide title (3 to 8 words). On Slide 1, write a compelling, tension-led hook heading that matches the emotional promise of youtube_title rather than a dry academic title.
   * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
-  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1, open immediately with the core tension or question in the first sentence—no generic channel greetings.
+  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1 on a full Devotional, write a tight, gripping 2-sentence hook (~22-28 words, roughly 8-11 seconds spoken) that immediately names the tension—no generic channel greetings.
 {short_related_cta_line}{devotional_outro_bridge_line}* Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
 * social_post: A thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
 * Preserve the study's theological meaning and Scripture references. Do not invent quotations
@@ -2670,17 +2744,19 @@ Detailed notes: {study_details}
 Return only valid JSON:
 {{
   "youtube_title": "Relatable Struggle or Curiosity Hook | Scripture",
+  "alt_youtube_title": "Contrasting Breakthrough or Paradox Angle | Scripture",
   "youtube_description": "Search-friendly 2-sentence hook answering the viewer's struggle.\\n\\nScripture references and closing prayer.",
   "youtube_tags": {sample_json_tags},
   "card_subtitle": "Short anchor Scripture or takeaway",
   "thumbnail_hook": "3 TO 4 WORD HOOK",
+  "alt_thumbnail_hook": "ALT 3 TO 4 WORDS",
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
   "slides": [
     {{
       "kicker": "TODAY'S FOCUS",
       "heading": "Slide 1 Tension-Led Hook Heading",
       "body": "Concise 1-2 sentence takeaway or anchor verse.",
-      "narration": "Paragraph 1 immediate hook into the tension."
+      "narration": "Tight 2-sentence immediate hook into the tension."
     }},
     {{
       "kicker": "SCRIPTURE ANCHOR",
@@ -2689,7 +2765,7 @@ Return only valid JSON:
       "narration": "Paragraph 2 Scripture insight."
     }}
   ],
-  "narration": "Paragraph 1 immediate hook into the tension.\\n\\nParagraph 2 Scripture insight."
+  "narration": "Tight 2-sentence immediate hook into the tension.\\n\\nParagraph 2 Scripture insight."
 }}
 """
 
@@ -2708,6 +2784,14 @@ Return only valid JSON:
         raise RuntimeError("Gemini returned no narration; refusing to create a silent video.")
 
     youtube_title = str(script_data.get("youtube_title") or study_title).strip()[:100]
+    alt_youtube_title = str(script_data.get("alt_youtube_title") or "").strip()[:100]
+    if not alt_youtube_title or alt_youtube_title.casefold() == youtube_title.casefold():
+        alt_youtube_title = (
+            f"{study_title} | {study_scripture}"[:100]
+            if (study_scripture and study_title.casefold() != youtube_title.casefold())
+            else f"The Hidden Truth in {study_scripture or study_title}"[:100]
+        )
+
     youtube_description = str(
         script_data.get("youtube_description")
         or f"{study_title}\n\nScripture: {study_scripture}\n\nA Bible study devotional."
@@ -2739,6 +2823,21 @@ Return only valid JSON:
         hook_words = hook_words[:4]
     thumbnail_hook = " ".join(hook_words)
 
+    raw_alt_hook = str(script_data.get("alt_thumbnail_hook") or "").strip().upper().rstrip(".!?:;,")
+    alt_hook_words = raw_alt_hook.split()
+    if not alt_hook_words:
+        alt_hook_words = ["TRUTH", "THAT", "SETS", "FREE"]
+    elif len(alt_hook_words) > 4:
+        alt_hook_words = alt_hook_words[:4]
+    alt_thumbnail_hook = " ".join(alt_hook_words)
+    if alt_thumbnail_hook == thumbnail_hook:
+        alt_thumbnail_hook = "THE KINGDOM SHIFT"
+
+    print(
+        f"A/B Variants Ready -> Primary: '{youtube_title}' [{thumbnail_hook}] | "
+        f"Variant B: '{alt_youtube_title}' [{alt_thumbnail_hook}]"
+    )
+
     social_post_body = str(script_data.get("social_post") or "").strip()
     if not social_post_body:
         social_post_body = build_fallback_social_post(
@@ -2753,12 +2852,20 @@ Return only valid JSON:
         synthesize_voiceover(narration, voice_path, voice_name=selected_voice)
     )
 
-    # Generate custom 1280x720 YouTube thumbnail
+    # Generate Primary + Variant B 1280x720 YouTube thumbnails
     theme_colors = PALETTES.get(visual_theme, PALETTES["navy_gold"])
     thumbnail_path = f"youtube_thumbnail_r{target_row}.jpg"
+    alt_thumbnail_path = f"youtube_thumbnail_alt_r{target_row}.jpg"
     make_youtube_thumbnail(
         output_path=thumbnail_path,
         hook_text=thumbnail_hook,
+        scripture_text=study_scripture,
+        background_path=local_background,
+        theme_name=visual_theme,
+    )
+    make_youtube_thumbnail(
+        output_path=alt_thumbnail_path,
+        hook_text=alt_thumbnail_hook,
         scripture_text=study_scripture,
         background_path=local_background,
         theme_name=visual_theme,
@@ -2838,7 +2945,7 @@ Return only valid JSON:
             video_clip = base_slides_clip.set_audio(final_audio)
 
         print(
-            f"Rendering {video_path} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides (18% zoom+pan), "
+            f"Rendering {video_path} ({duration:.1f}s) with {len(slides_data)} Ken Burns slides, "
             "burned-in captions & audio ducking..."
         )
         video_clip.write_videofile(
@@ -2886,10 +2993,15 @@ Return only valid JSON:
             youtube_description = f"{youtube_description}\n\n{continue_study_line}"
         print(f"Linked 'Continue the Study' bridge -> '{related_dev_title}' ({related_dev_url}).")
 
-    # Build exact 0:00 YouTube Chapters from actual rendered slide durations
+    # Build exact 0:00 YouTube Chapters from actual rendered slide durations (matching fast-cut Slide 1)
     crossfade_sec = 0.75 if (len(slides_data) > 1 and duration > len(slides_data) * 2.5) else 0.0
+    fast_cut = (not is_short and len(slides_data) >= 3)
     slide_durations = compute_slide_durations(
-        slides_data, word_timings, duration, crossfade_sec=crossfade_sec
+        slides_data,
+        word_timings,
+        duration,
+        crossfade_sec=crossfade_sec,
+        fast_cut_hook=fast_cut,
     )
     if not is_short and len(slides_data) >= 3:
         chapter_lines = ["⏱️ Chapters:"]
@@ -3013,6 +3125,8 @@ Return only valid JSON:
         {"range": gspread.utils.rowcol_to_a1(target_row, SOCIAL_POST_COL), "values": [[final_social_post]]},
         {"range": gspread.utils.rowcol_to_a1(target_row, COMMENT_STATUS_COL), "values": [[comment_status]]},
         {"range": gspread.utils.rowcol_to_a1(target_row, PLAYLIST_STATUS_COL), "values": [[playlist_status]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, ALT_TITLE_COL), "values": [[alt_youtube_title]]},
+        {"range": gspread.utils.rowcol_to_a1(target_row, ALT_HOOK_COL), "values": [[alt_thumbnail_hook]]},
     ]
     if used_music_file_id:
         sheet_updates.append(
@@ -3031,6 +3145,8 @@ Return only valid JSON:
     study["Social Post"] = final_social_post
     study["Comment Status"] = comment_status
     study["Playlist Status"] = playlist_status
+    study["Alt Title"] = alt_youtube_title
+    study["Alt Thumbnail Hook"] = alt_thumbnail_hook
     if used_music_file_id:
         study["Music Track"] = used_music_file_id
     if used_bg_file_id:
@@ -3053,6 +3169,8 @@ Return only valid JSON:
             is_short_video=is_short,
             parent_study_url=parent_study_url,
             parent_study_title=parent_study_title,
+            alt_title=alt_youtube_title,
+            alt_thumbnail_hook=alt_thumbnail_hook,
         )
     except Exception as exc:
         print(f"WARNING: Video uploaded, but review email failed: {exc}")
