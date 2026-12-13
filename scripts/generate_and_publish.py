@@ -742,7 +742,6 @@ def format_question_first_comment(social_post_text, fallback_study_title="", con
         base_q = f"What stood out to you most in today's study on {fallback_study_title}?"
         return f"{base_q}\n\n{continue_study_block}".strip() if continue_study_block else base_q
 
-    # Split trailing watch link(s) so we can place Question first, Body second, Links at bottom
     lines = [line.strip() for line in raw.splitlines()]
     body_lines = []
     link_lines = []
@@ -756,7 +755,6 @@ def format_question_first_comment(social_post_text, fallback_study_title="", con
 
     body_text = re.sub(r"\n{3,}", "\n\n", "\n".join(body_lines)).strip()
 
-    # Locate the first reflective question sentence (ending with '?')
     question_match = re.search(r"([^.!?\n]*\?)", body_text)
     if question_match:
         lead_question = question_match.group(1).strip()
@@ -962,7 +960,7 @@ def value_from_row(row, *possible_names, default=""):
     return default
 
 
-# --- ENHANCEMENT #5: AUTOMATED SHORTS SPINOFF ("MICRO-SEED") ---
+# --- ENHANCEMENT #2 & #5: TWO-ANGLE AUTOMATED SHORTS SPINOFF ("MICRO-SEED") ---
 def _parse_sast_datetime(raw_str):
     value = str(raw_str or "").strip()
     if not value:
@@ -976,17 +974,17 @@ def _parse_sast_datetime(raw_str):
         return None
 
 
-def find_next_afternoon_sast_slot(parent_scheduled_iso, existing_records):
-    """Find the next open 14:00:00+02:00 afternoon slot starting the day after parent_scheduled_iso."""
+def find_next_afternoon_sast_slot(parent_scheduled_iso, existing_records, min_days_ahead=1):
+    """Find the next open 14:00:00+02:00 afternoon slot at least min_days_ahead after parent_scheduled_iso."""
     now_sast = datetime.now(SAST_TZ)
     parent_dt = _parse_sast_datetime(parent_scheduled_iso)
     base_dt = parent_dt if (parent_dt and parent_dt > now_sast) else now_sast
 
-    candidate = (base_dt + timedelta(days=1)).replace(
+    candidate = (base_dt + timedelta(days=max(1, int(min_days_ahead)))).replace(
         hour=14, minute=0, second=0, microsecond=0
     )
     if candidate <= now_sast + timedelta(minutes=30):
-        candidate = (now_sast + timedelta(days=1)).replace(
+        candidate = (now_sast + timedelta(days=max(1, int(min_days_ahead)))).replace(
             hour=14, minute=0, second=0, microsecond=0
         )
 
@@ -1004,47 +1002,67 @@ def find_next_afternoon_sast_slot(parent_scheduled_iso, existing_records):
     return candidate.isoformat(timespec="seconds")
 
 
-def build_fallback_micro_seed(title, scripture, summary, details_html, parent_url):
-    """Deterministic fallback Micro-Seed Short if Gemini extraction is unavailable."""
+def build_fallback_micro_seeds(title, scripture, summary, details_html, parent_url):
+    """Deterministic fallback pair of Micro-Seed Shorts if Gemini extraction is unavailable."""
     plain_details = re.sub(r"<[^>]+>", " ", str(details_html or ""))
     plain_details = re.sub(r"\s+", " ", html.unescape(plain_details)).strip()
-    first_sentence = (
-        plain_details.split(".")[0].strip() + "."
-        if "." in plain_details and plain_details.split(".")[0].strip()
-        else str(summary or title).strip()
-    )
-    return {
-        "short_title": f"{title} — Key Insight",
-        "short_scripture": scripture,
-        "short_summary": first_sentence[:240],
-        "short_details": (
-            f"<h3>Micro-Seed Insight</h3><p>{html.escape(first_sentence)}</p>"
-            f"<p>{html.escape(str(summary or '').strip())}</p>"
-            f"<p>Watch the full devotional teaching: {html.escape(parent_url)}</p>"
-        ),
-        "creative_brief": (
-            f"45-second Micro-Seed Short distilled from '{title}'. "
-            f"Deliver one sharp, memorable biblical insight or word study and invite viewers "
-            f"to tap the related video link below for the full devotional: {parent_url}"
-        ),
-    }
+    sentences = [s.strip() + "." for s in plain_details.split(".") if s.strip()]
+    first_sentence = sentences[0] if sentences else str(summary or title).strip()
+    second_sentence = sentences[1] if len(sentences) > 1 else str(summary or title).strip()
+
+    return [
+        {
+            "angle": "Tension Hook",
+            "short_title": f"{title} — Key Tension",
+            "short_scripture": scripture,
+            "short_summary": first_sentence[:240],
+            "short_details": (
+                f"<h3>Micro-Seed Focus: The Tension</h3><p>{html.escape(first_sentence)}</p>"
+                f"<p>{html.escape(str(summary or '').strip())}</p>"
+                f"<p>Watch the full devotional teaching: {html.escape(parent_url)}</p>"
+            ),
+            "creative_brief": (
+                f"45-second Micro-Seed Short (Angle 1: Relatable Tension) distilled from '{title}'. "
+                f"Open with the core human struggle and invite viewers to tap the related video link below "
+                f"for the full devotional: {parent_url}"
+            ),
+        },
+        {
+            "angle": "Word Study & Breakthrough",
+            "short_title": f"{title} — Deeper Insight",
+            "short_scripture": scripture,
+            "short_summary": second_sentence[:240],
+            "short_details": (
+                f"<h3>Micro-Seed Focus: Deeper Insight</h3><p>{html.escape(second_sentence)}</p>"
+                f"<p>{html.escape(str(summary or '').strip())}</p>"
+                f"<p>Watch the full devotional teaching: {html.escape(parent_url)}</p>"
+            ),
+            "creative_brief": (
+                f"45-second Micro-Seed Short (Angle 2: Word Study & Breakthrough) distilled from '{title}'. "
+                f"Unpack the key biblical breakthrough or Hebrew/Greek insight and invite viewers to tap "
+                f"the related video link below for the full devotional: {parent_url}"
+            ),
+        },
+    ]
 
 
 def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtube_url, parent_scheduled_iso):
     """
-    Enhancement #5: Extract a standalone 45-second Micro-Seed YouTube Short from a
-    full Devotional, append it to Sheet1 queued for the following afternoon, and
-    return (new_row_number, new_row_dict) so Stage 1 can immediately render it.
+    Enhancement #2 & #5: Extract TWO distinct 45-second Micro-Seed YouTube Shorts
+    from a full Devotional (Angle 1: Tension/Problem Hook for Day +1 afternoon;
+    Angle 2: Word Study/Breakthrough for Day +3 afternoon), append both to Sheet1,
+    and return a list of (new_row_number, new_row_dict) tuples so Stage 1 can
+    immediately render both while the parent Devotional is Unlisted.
     """
     parent_format = str(value_from_row(parent_row, "Video Format", default="Devotional")).strip()
     if "short" in parent_format.casefold():
         print(f"Row {parent_row_number} is already a Short; skipping Micro-Seed spinoff.")
-        return None, None
+        return []
 
     existing_spinoff = str(value_from_row(parent_row, "Spinoff Status")).strip()
     if existing_spinoff.casefold().startswith("created"):
         print(f"Row {parent_row_number} already has a Micro-Seed spinoff ({existing_spinoff}); skipping.")
-        return None, None
+        return []
 
     parent_id = str(value_from_row(parent_row, "ID")).strip()
     parent_title = str(value_from_row(parent_row, "Title", default="Untitled Study")).strip()
@@ -1058,6 +1076,7 @@ def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtu
 
     # Guard against duplicate Short rows referencing the same parent study or YouTube URL
     title_needle = parent_title.casefold()
+    existing_short_titles = []
     for rec in records:
         rec_fmt = str(value_from_row(rec, "Video Format")).strip().casefold()
         rec_title = str(value_from_row(rec, "Title")).strip()
@@ -1066,21 +1085,26 @@ def create_shorts_spinoff_micro_seed(parent_row_number, parent_row, parent_youtu
             (title_needle and title_needle in rec_title.casefold())
             or (parent_youtube_url and parent_youtube_url in rec_details)
         ):
-            status_msg = f"Created (existing Short '{rec_title}')"
-            sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, status_msg)
-            parent_row["Spinoff Status"] = status_msg
-            print(f"Micro-Seed Short already exists for '{parent_title}'; updated Spinoff Status.")
-            return None, None
+            existing_short_titles.append(rec_title)
 
-    print(f"Enhancement #5: Generating 45-second Micro-Seed Short from Row {parent_row_number} ('{parent_title}')...")
+    if len(existing_short_titles) >= 2:
+        status_msg = f"Created ({len(existing_short_titles)} existing Shorts)"
+        sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, status_msg)
+        parent_row["Spinoff Status"] = status_msg
+        print(f"Micro-Seed Shorts already exist for '{parent_title}'; updated Spinoff Status.")
+        return []
+
+    print(f"Enhancement #2: Generating 2-Angle Micro-Seed Shorts from Row {parent_row_number} ('{parent_title}')...")
     micro_prompt = f"""
-You are a reverent, Christ-centred Bible teacher creating a 45-second YouTube Short ("Micro-Seed") spinoff from a full-length devotional.
-Extract the single sharpest 45-second insight, memorable biblical contrast, or Hebrew/Greek word study from the devotional below.
+You are a reverent, Christ-centred Bible teacher creating TWO distinct 45-second YouTube Shorts ("Micro-Seeds") from a single full-length devotional.
+Each Short must stand alone and approach the study from a completely different angle so viewers who see both get fresh value:
+- Short 1 ("Tension Hook"): Focus on the relatable human struggle, emotional weight, or spiritual trap, and point toward the biblical answer.
+- Short 2 ("Word Study & Breakthrough"): Unpack a specific Hebrew/Greek word study, biblical paradox, or surprising Kingdom truth from the notes.
 
 Rules:
 - Stay 100% faithful to the supplied study's theology and Scripture references. Do not invent verses or outside doctrines.
-- Keep it punchy, clear, and gripping for vertical mobile viewers (~115-130 words when spoken).
-- Include a brief closing invitation pointing viewers to tap the related video link below for the full teaching: {parent_youtube_url}
+- Keep each Short punchy, clear, and gripping for vertical mobile viewers (~115-130 words when spoken).
+- End each Short's creative_brief with an invitation pointing viewers to tap the related video link below for the full teaching: {parent_youtube_url}
 
 Parent Title: {parent_title}
 Category: {parent_category}
@@ -1090,36 +1114,43 @@ Detailed Notes: {parent_details}
 
 Return only valid JSON:
 {{
-  "short_title": "Punchy, curiosity-sparking Short title (under 65 chars)",
-  "short_scripture": "Primary anchor verse reference",
-  "short_summary": "1-2 sentence core insight for the Short",
-  "short_details": "<h3>Micro-Seed Focus</h3><p>Concise teaching notes and key Greek/Hebrew insight for the 45-second Short, ending with a reference to the full devotional: {parent_youtube_url}</p>",
-  "creative_brief": "45-second Micro-Seed Short: open with an immediate hook, unpack the sharpest insight/word study, and invite viewers to tap the related video link below for the full study ({parent_youtube_url})"
+  "shorts": [
+    {{
+      "angle": "Tension Hook",
+      "short_title": "Curiosity-sparking Short 1 title (under 62 chars)",
+      "short_scripture": "Primary anchor verse reference",
+      "short_summary": "1-2 sentence core insight for Short 1",
+      "short_details": "<h3>Micro-Seed Focus: Tension Hook</h3><p>Concise teaching notes for Short 1, ending with a reference to the full devotional: {parent_youtube_url}</p>",
+      "creative_brief": "45-second Micro-Seed Short (Tension Hook): open with the relatable struggle, deliver one sharp biblical contrast, and invite viewers to tap the related video link below for the full study ({parent_youtube_url})"
+    }},
+    {{
+      "angle": "Word Study & Breakthrough",
+      "short_title": "Curiosity-sparking Short 2 title (under 62 chars)",
+      "short_scripture": "Primary anchor verse reference",
+      "short_summary": "1-2 sentence core insight for Short 2",
+      "short_details": "<h3>Micro-Seed Focus: Word Study</h3><p>Concise teaching notes and key Greek/Hebrew insight for Short 2, ending with a reference to the full devotional: {parent_youtube_url}</p>",
+      "creative_brief": "45-second Micro-Seed Short (Word Study & Breakthrough): unpack the key Greek/Hebrew insight or paradox and invite viewers to tap the related video link below for the full study ({parent_youtube_url})"
+    }}
+  ]
 }}
 """
+    extracted_shorts = []
     try:
         micro_resp = generate_with_fallback(micro_prompt, max_attempts=4)
         micro_data = parse_json_response(micro_resp.text)
+        if isinstance(micro_data, dict) and isinstance(micro_data.get("shorts"), list):
+            extracted_shorts = [item for item in micro_data["shorts"] if isinstance(item, dict) and item.get("short_details")]
     except Exception as exc:
-        print(f"WARNING: Gemini Micro-Seed extraction failed ({exc}); using deterministic fallback.")
-        micro_data = None
+        print(f"WARNING: Gemini 2-Angle Micro-Seed extraction failed ({exc}); using deterministic fallback.")
 
-    if not isinstance(micro_data, dict) or not micro_data.get("short_details"):
-        micro_data = build_fallback_micro_seed(
+    if len(extracted_shorts) < 2:
+        fallback_pair = build_fallback_micro_seeds(
             parent_title, parent_scripture, parent_summary, parent_details, parent_youtube_url
         )
-
-    short_title = str(micro_data.get("short_title") or f"{parent_title} — Key Insight").strip()
-    if "(short)" not in short_title.casefold():
-        short_title = f"{short_title} (Short)"
-    short_scripture = str(micro_data.get("short_scripture") or parent_scripture).strip() or parent_scripture
-    short_summary = str(micro_data.get("short_summary") or parent_summary).strip() or parent_summary
-    short_details = str(micro_data.get("short_details") or "").strip()
-    if parent_youtube_url and parent_youtube_url not in short_details:
-        short_details += f"\n<p>Watch the full devotional teaching: {html.escape(parent_youtube_url)}</p>"
-    short_brief = str(micro_data.get("creative_brief") or "").strip()
-
-    next_afternoon_iso = find_next_afternoon_sast_slot(parent_scheduled_iso, records)
+        for fb in fallback_pair:
+            if len(extracted_shorts) >= 2:
+                break
+            extracted_shorts.append(fb)
 
     # Map dynamically to the exact headers in Sheet1 (with standard A-P fallbacks)
     id_col = find_column("ID") or 1
@@ -1132,38 +1163,65 @@ Return only valid JSON:
     theme_col = find_column("Visual Theme") or 13
     voice_col = find_column("Voice Style") or 14
 
-    row_width = max(len(headers), SPINOFF_STATUS_COL)
-    new_row = [""] * row_width
-    new_row[id_col - 1] = str(uuid.uuid4())
-    new_row[title_col - 1] = short_title
-    new_row[cat_col - 1] = parent_category
-    new_row[scrip_col - 1] = short_scripture
-    new_row[sum_col - 1] = short_summary
-    new_row[det_col - 1] = short_details
-    new_row[STATUS_COL - 1] = "Ready"
-    new_row[SCHEDULE_COL - 1] = next_afternoon_iso
-    new_row[FORMAT_COL - 1] = "Short"
-    new_row[brief_col - 1] = short_brief
-    new_row[theme_col - 1] = parent_theme
-    new_row[voice_col - 1] = parent_voice
-    new_row[MIX_LEVEL_COL - 1] = parent_mix
-    parent_tag = parent_id[:8] if parent_id else f"row-{parent_row_number}"
-    new_row[SPINOFF_STATUS_COL - 1] = f"Micro-Seed from Row {parent_row_number} ({parent_tag})"
+    day_offsets = [1, 3]
+    created_children = []
+    summary_tags = []
 
-    # Leave MUSIC_TRACK_COL and BG_IMAGE_COL blank so Stage 1 rotates fresh Drive assets via _PipelineState
-    new_row_number = len(records) + 2
-    sheets_call_with_retry(sheet.append_row, new_row, value_input_option="USER_ENTERED")
-    spinoff_note = f"Created Short (Row {new_row_number} @ {next_afternoon_iso})"
+    for idx, item in enumerate(extracted_shorts[:2]):
+        angle_label = str(item.get("angle") or f"Angle {idx + 1}").strip()
+        short_title = str(item.get("short_title") or f"{parent_title} — {angle_label}").strip()
+        if "(short)" not in short_title.casefold():
+            short_title = f"{short_title} (Short)"
+        short_scripture = str(item.get("short_scripture") or parent_scripture).strip() or parent_scripture
+        short_summary = str(item.get("short_summary") or parent_summary).strip() or parent_summary
+        short_details = str(item.get("short_details") or "").strip()
+        if parent_youtube_url and parent_youtube_url not in short_details:
+            short_details += f"\n<p>Watch the full devotional teaching: {html.escape(parent_youtube_url)}</p>"
+        short_brief = str(item.get("creative_brief") or "").strip()
+
+        afternoon_iso = find_next_afternoon_sast_slot(
+            parent_scheduled_iso,
+            records,
+            min_days_ahead=day_offsets[idx],
+        )
+
+        row_width = max(len(headers), SPINOFF_STATUS_COL)
+        new_row = [""] * row_width
+        new_row[id_col - 1] = str(uuid.uuid4())
+        new_row[title_col - 1] = short_title
+        new_row[cat_col - 1] = parent_category
+        new_row[scrip_col - 1] = short_scripture
+        new_row[sum_col - 1] = short_summary
+        new_row[det_col - 1] = short_details
+        new_row[STATUS_COL - 1] = "Ready"
+        new_row[SCHEDULE_COL - 1] = afternoon_iso
+        new_row[FORMAT_COL - 1] = "Short"
+        new_row[brief_col - 1] = short_brief
+        new_row[theme_col - 1] = parent_theme
+        new_row[voice_col - 1] = parent_voice
+        new_row[MIX_LEVEL_COL - 1] = parent_mix
+        parent_tag = parent_id[:8] if parent_id else f"row-{parent_row_number}"
+        new_row[SPINOFF_STATUS_COL - 1] = f"Micro-Seed ({angle_label}) from Row {parent_row_number} ({parent_tag})"
+
+        new_row_number = len(records) + 2
+        sheets_call_with_retry(sheet.append_row, new_row, value_input_option="USER_ENTERED")
+
+        new_row_dict = {
+            headers[i]: (new_row[i] if i < len(new_row) else "")
+            for i in range(len(headers))
+        }
+        records.append(new_row_dict)
+        created_children.append((new_row_number, new_row_dict))
+        summary_tags.append(f"Row {new_row_number} @ {afternoon_iso}")
+        print(
+            f"Enhancement #2 complete: Queued Short {idx + 1}/2 ('{short_title}') "
+            f"on Row {new_row_number} for {afternoon_iso}."
+        )
+
+    spinoff_note = f"Created 2 Shorts ({', '.join(summary_tags)})"
     sheets_call_with_retry(sheet.update_cell, parent_row_number, SPINOFF_STATUS_COL, spinoff_note)
     parent_row["Spinoff Status"] = spinoff_note
-
-    new_row_dict = {
-        headers[i]: (new_row[i] if i < len(new_row) else "")
-        for i in range(len(headers))
-    }
-    records.append(new_row_dict)
-    print(f"Enhancement #5 complete: Queued '{short_title}' on Row {new_row_number} for {next_afternoon_iso}.")
-    return new_row_number, new_row_dict
+    return created_children
 
 
 def get_next_rotated_drive_asset(folder_name, state_key, asset_kind="image"):
@@ -1278,7 +1336,6 @@ def download_drive_asset(
                 file_id = matches[0]["id"]
                 original_name = matches[0]["name"]
 
-        # Rotate across the full Drive folder whenever blank, 'auto', or a creative text prompt
         if not file_id and fallback_folder_name and state_key:
             if value and value.casefold() != "auto":
                 print(f"Drive asset '{value[:60]}' is a text prompt; rotating from '{fallback_folder_name}'.")
@@ -1435,8 +1492,8 @@ for row_number, row in enumerate(records, start=2):
     sheets_call_with_retry(sheet.batch_update, batch_updates)
     print(f"Row {row_number} ('{row_title}') is now Public on YouTube and marked 'Published' ({published_sast}).")
 
-    # Safety-net fallback: if an older Devotional did not already generate its Short during Stage 1,
-    # create the Micro-Seed Short row now (duplicate guard skips if Stage 1 already created it).
+    # Safety-net fallback: if an older Devotional did not already generate its Shorts during Stage 1,
+    # create the Micro-Seed Shorts now (duplicate guard skips if Stage 1 already created them).
     try:
         create_shorts_spinoff_micro_seed(
             parent_row_number=row_number,
@@ -2389,9 +2446,18 @@ def render_and_stage_row(target_row, study):
         asset_kind="audio",
     )
 
-    # Generate multi-slide storyboard, high-CTR title/hook, TagLibrary tags & social post with Gemini
+    # Resolve parent study (for Shorts) or next same-category Devotional (for Spoken Outro Bridge)
     parent_study_url = extract_first_youtube_url(study_details, creative_brief) if is_short else ""
     parent_study_title = find_parent_study_title(parent_study_url) if parent_study_url else ""
+
+    related_dev_title, related_dev_url = (
+        ("", "")
+        if is_short
+        else find_related_devotional_for_continue_study(
+            current_row_number=target_row,
+            category_name=study_category,
+        )
+    )
 
     tag_library_entries = load_tag_library()
     approved_tag_names = [tag for tag, _ in tag_library_entries]
@@ -2406,7 +2472,7 @@ def render_and_stage_row(target_row, study):
     slide_count_guidance = (
         "2 distinct slides (1: Tension & Anchor Verse, 2: Breakthrough & Open-Loop Call to Full Study)"
         if is_short
-        else "4 to 5 distinct slides (1: Relatable Tension & Hook, 2: Scripture Anchor, 3: Core Truth / Word Insight, 4: Daily Application, 5: Closing Prayer)"
+        else "4 to 5 distinct slides (1: Relatable Tension & Hook, 2: Scripture Anchor, 3: Core Truth / Word Insight, 4: Daily Application, 5: Closing Prayer & Next Study Bridge)"
     )
     slide_breakdown_line = (
         f"Optional slide breakdown guidance: {slide_breakdown}\n"
@@ -2431,6 +2497,13 @@ def render_and_stage_row(target_row, study):
         if (is_short and parent_study_url)
         else ""
     )
+    devotional_outro_bridge_line = (
+        f"* Spoken Outro Bridge: Right after the closing prayer at the end of the final slide's narration, "
+        f"add a warm 1-sentence invitation inviting the listener to continue their study in the video linked in the description, "
+        f"'{related_dev_title}' (never read a raw URL aloud).\n"
+        if (not is_short and related_dev_title)
+        else ""
+    )
 
     prompt = f"""
 You are a reverent, Christ-centred Bible teacher and YouTube strategist creating a {video_format} devotional.
@@ -2453,7 +2526,7 @@ Requirements:
   * "heading": clear, bold slide title (3 to 8 words). On Slide 1, write a compelling, tension-led hook heading that matches the emotional promise of youtube_title rather than a dry academic title.
   * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
   * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1, open immediately with the core tension or question in the first sentence—no generic channel greetings.
-{short_related_cta_line}* Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
+{short_related_cta_line}{devotional_outro_bridge_line}* Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
 * social_post: A thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
 * Preserve the study's theological meaning and Scripture references. Do not invent quotations
   or claim that a paraphrase is a direct Bible quotation.
@@ -2675,14 +2748,6 @@ Return only valid JSON:
         raise RuntimeError("Video render did not produce a valid MP4 file.")
 
     # Enhancement #1: "Continue the Study" Description Bridge (same-category Devotional auto-linker)
-    related_dev_title, related_dev_url = (
-        ("", "")
-        if is_short
-        else find_related_devotional_for_continue_study(
-            current_row_number=target_row,
-            category_name=study_category,
-        )
-    )
     continue_study_line = ""
     if related_dev_url:
         cat_badge = f" ({study_category})" if study_category else ""
@@ -2858,7 +2923,7 @@ Return only valid JSON:
     return youtube_url, is_short
 
 
-# --- 6. SELECT THE EARLIEST READY STUDY & IMMEDIATELY CHAIN LINKED SHORT ---
+# --- 6. SELECT THE EARLIEST READY STUDY & IMMEDIATELY CHAIN 2 LINKED SHORTS ---
 ready_rows = []
 for row_number, row in enumerate(records, start=2):
     if str(value_from_row(row, "Video Status")).strip().casefold() == "ready":
@@ -2875,24 +2940,24 @@ _, target_row, study = ready_rows[0]
 parent_youtube_url, rendered_is_short = render_and_stage_row(target_row, study)
 
 # If a full-length Devotional was just rendered, immediately generate and render its
-# linked Micro-Seed Short while the Devotional is Unlisted so both can be linked & reviewed together.
+# 2 linked Micro-Seed Shorts while the Devotional is Unlisted so all 3 can be linked & reviewed together.
 if not rendered_is_short:
     try:
         parent_sched = str(value_from_row(study, "Scheduled Date")).strip()
-        child_row_num, child_study = create_shorts_spinoff_micro_seed(
+        child_shorts = create_shorts_spinoff_micro_seed(
             parent_row_number=target_row,
             parent_row=study,
             parent_youtube_url=parent_youtube_url,
             parent_scheduled_iso=parent_sched,
         )
-        if child_row_num and child_study:
+        for idx, (child_row_num, child_study) in enumerate(child_shorts, start=1):
             print(
-                f"Immediately rendering linked Micro-Seed Short on Row {child_row_num} "
+                f"Immediately rendering linked Micro-Seed Short {idx}/{len(child_shorts)} on Row {child_row_num} "
                 f"while Row {target_row} is Unlisted..."
             )
             render_and_stage_row(child_row_num, child_study)
     except Exception as child_exc:
         print(
-            f"WARNING: Devotional Row {target_row} succeeded, but immediate Micro-Seed Short "
+            f"WARNING: Devotional Row {target_row} succeeded, but immediate Micro-Seed Shorts "
             f"generation/render encountered an error: {child_exc}"
         )
