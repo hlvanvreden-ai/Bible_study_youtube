@@ -137,6 +137,12 @@ def extract_first_youtube_url(*texts):
     return ""
 
 
+def extract_comment_id_from_status(comment_status):
+    """Extract the YouTube top-level comment ID stored in Comment Status ('... (ID:<id>)')."""
+    match = re.search(r"\bID:([A-Za-z0-9_-]+)", str(comment_status or ""))
+    return match.group(1) if match else ""
+
+
 def send_review_notification(
     row_idx,
     study_title,
@@ -150,10 +156,16 @@ def send_review_notification(
     parent_study_title="",
     raise_on_missing_secrets=False,
 ):
-    """Send an HTML Gmail review alert with clickable video preview, Studio Related-Video helper for Shorts, and Approve/Reject buttons."""
+    """Send an HTML Gmail review alert with clickable video preview, Studio Related-Video helper for Shorts, 1-Click Comment Pinning, and Approve/Reject buttons."""
     video_id = youtube_video_id(youtube_url)
     thumb_url = f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg" if video_id else ""
     studio_edit_url = f"https://studio.youtube.com/video/{video_id}/edit" if video_id else ""
+    comment_id = extract_comment_id_from_status(comment_status)
+    pin_comment_url = (
+        f"https://www.youtube.com/watch?v={video_id}&lc={comment_id}"
+        if (video_id and comment_id)
+        else ""
+    )
     parent_vid = youtube_video_id(parent_study_url) if parent_study_url else ""
     base_url = REVIEW_WEBAPP_URL.rstrip("?")
     separator = "&" if "?" in base_url else "?"
@@ -207,6 +219,30 @@ def send_review_notification(
         </div>
         """
 
+    plain_pin_section = (
+        f"\nPin Question-First Comment (1-Click Highlighted Link):\n{pin_comment_url}\n"
+        if pin_comment_url
+        else ""
+    )
+    pin_comment_block = (
+        f"""
+        <div style="margin-top:14px;background:#1e1b4b;border:1px solid #818cf8;border-radius:10px;padding:14px;">
+          <div style="font-size:11px;color:#c7d2fe;font-weight:bold;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;">
+            📌 Pin Question-First Comment (1-Click Setup)
+          </div>
+          <p style="color:#e2e8f0;font-size:13px;line-height:1.5;margin:0 0 10px;">
+            Your Question-First comment and author reply seed are live. Open the highlighted comment and click <strong>&#8942; &rarr; Pin</strong> so it stays locked at the top:
+          </p>
+          <a href="{pin_comment_url}" target="_blank"
+             style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;padding:10px 14px;border-radius:8px;font-weight:bold;font-size:13px;">
+            Open Highlighted Comment &rarr; Pin to Top
+          </a>
+        </div>
+        """
+        if pin_comment_url
+        else ""
+    )
+
     plain_social_section = (
         f"\n4. Suggested Social Post (YouTube Comment: {comment_status or 'Saved in Sheet'}):\n{social_post.strip()}\n"
         if social_post.strip()
@@ -225,6 +261,7 @@ def send_review_notification(
         f"2. Approve & Publish Now:\n{approve_link}\n\n"
         f"3. Reject:\n{reject_link}\n"
         f"{plain_related_section}"
+        f"{plain_pin_section}"
         f"{plain_social_section}"
     )
 
@@ -291,6 +328,7 @@ def send_review_notification(
       </table>
 
       {related_video_block}
+      {pin_comment_block}
       {social_block}
     </div>
     """
@@ -778,6 +816,36 @@ def format_question_first_comment(social_post_text, fallback_study_title="", con
     return assembled.strip()
 
 
+def build_reply_seed_text(
+    study_title,
+    study_scripture="",
+    is_short=False,
+    parent_study_url="",
+    related_dev_title="",
+    related_dev_url="",
+):
+    """
+    Build a concise author reply to seed underneath the top-level Question-First comment,
+    giving viewers an immediate study anchor and direct next-video link.
+    """
+    verse_note = f" ({study_scripture})" if study_scripture else ""
+    if is_short and parent_study_url:
+        return (
+            f"📖 Want to go deeper into {study_title}{verse_note}? "
+            f"Watch the full verse-by-verse teaching here: {parent_study_url}\n\n"
+            f"Drop your thoughts or prayer request above—we read every reply!"
+        )
+    if related_dev_url and related_dev_title:
+        return (
+            f"🙏 Praying this study on {study_title}{verse_note} strengthens your walk today.\n\n"
+            f"Next up in this series — {related_dev_title}: {related_dev_url}"
+        )
+    return (
+        f"🙏 Praying this study on {study_title}{verse_note} strengthens your walk today. "
+        f"Share which verse spoke to you most—we read every reply!"
+    )
+
+
 def resolve_playlist_for_category(category_name, auto_create=True):
     """
     Resolve a Sheet Category (Column C) to (playlist_id, playlist_title).
@@ -914,8 +982,12 @@ def assign_video_to_category_playlist(video_id, category_name):
     return f"Failed: {last_err[:100]}"
 
 
-def post_youtube_comment(video_id, comment_text):
-    """Post a top-level comment on the YouTube video and return a status label."""
+def post_youtube_comment(video_id, comment_text, reply_seed_text=""):
+    """
+    Post a top-level Question-First comment on the YouTube video, optionally seed an
+    initial author reply underneath it via comments().insert, and return a status
+    string containing the comment ID so the review card can provide a 1-click Pin link.
+    """
     text = str(comment_text or "").strip()
     if not video_id or not text:
         return "Skipped"
@@ -934,8 +1006,29 @@ def post_youtube_comment(video_id, comment_text):
             },
         ).execute()
         comment_id = response.get("id", "")
-        print(f"Posted thought-provoking comment on YouTube video {video_id} (comment ID: {comment_id}).")
-        return "Posted"
+        print(f"Posted Question-First comment on YouTube video {video_id} (comment ID: {comment_id}).")
+
+        reply_clean = str(reply_seed_text or "").strip()
+        if comment_id and reply_clean:
+            try:
+                time.sleep(2)
+                reply_resp = youtube.comments().insert(
+                    part="snippet",
+                    body={
+                        "snippet": {
+                            "parentId": comment_id,
+                            "textOriginal": reply_clean,
+                        }
+                    },
+                ).execute()
+                reply_id = reply_resp.get("id", "")
+                print(f"Seeded author reply on comment {comment_id} (reply ID: {reply_id}).")
+                return f"Posted + Reply Seeded (ID:{comment_id})"
+            except Exception as reply_exc:
+                print(f"WARNING: Top-level comment posted, but reply seeding failed: {reply_exc}")
+                return f"Posted (ID:{comment_id})"
+
+        return f"Posted (ID:{comment_id})" if comment_id else "Posted"
     except Exception as exc:
         detail = str(exc)
         if hasattr(exc, "content") and exc.content:
@@ -1418,6 +1511,8 @@ for row_number, row in enumerate(records, start=2):
 
     row_title = str(value_from_row(row, "Title", default="Untitled Study")).strip()
     row_category = str(value_from_row(row, "Category")).strip()
+    row_scripture = str(value_from_row(row, "Scripture")).strip()
+    row_is_short = str(value_from_row(row, "Video Format")).strip().casefold() == "short"
     video_url = str(value_from_row(row, "YouTube URL")).strip()
     video_id = youtube_video_id(video_url)
     if not video_id:
@@ -1477,8 +1572,43 @@ for row_number, row in enumerate(records, start=2):
         {"range": gspread.utils.rowcol_to_a1(row_number, STATUS_COL), "values": [["Published"]]},
     ]
 
-    if existing_social_post and existing_comment_status.casefold() != "posted":
-        comment_result = post_youtube_comment(video_id, existing_social_post)
+    if existing_social_post and not existing_comment_status.casefold().startswith("posted"):
+        s2_parent_url = (
+            extract_first_youtube_url(
+                value_from_row(row, "Details"),
+                value_from_row(row, "Creative Brief"),
+            )
+            if row_is_short
+            else ""
+        )
+        s2_rel_title, s2_rel_url = (
+            ("", "")
+            if row_is_short
+            else find_related_devotional_for_continue_study(
+                current_row_number=row_number,
+                category_name=row_category,
+                exclude_video_id=video_id,
+            )
+        )
+        s2_continue_line = (
+            f"📖 Continue the Study ({row_category}): {s2_rel_title}\n{s2_rel_url}"
+            if (s2_rel_url and row_category)
+            else (f"📖 Continue the Study: {s2_rel_title}\n{s2_rel_url}" if s2_rel_url else "")
+        )
+        s2_comment = format_question_first_comment(
+            existing_social_post,
+            fallback_study_title=row_title,
+            continue_study_block=s2_continue_line,
+        )
+        s2_reply_seed = build_reply_seed_text(
+            study_title=row_title,
+            study_scripture=row_scripture,
+            is_short=row_is_short,
+            parent_study_url=s2_parent_url,
+            related_dev_title=s2_rel_title,
+            related_dev_url=s2_rel_url,
+        )
+        comment_result = post_youtube_comment(video_id, s2_comment, reply_seed_text=s2_reply_seed)
         batch_updates.append(
             {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
         )
@@ -2406,8 +2536,8 @@ def build_ducked_music_track(
 def render_and_stage_row(target_row, study):
     """
     Render a single study row (Devotional or Short), upload to YouTube as Unlisted,
-    route to category playlist, post comment, update Sheet1 to Pending Review,
-    send the Gmail review alert, and return (youtube_url, is_short).
+    route to category playlist, post Question-First comment + reply seed, update Sheet1
+    to Pending Review, send the Gmail review alert, and return (youtube_url, is_short).
     """
     study_title = str(value_from_row(study, "Title", default="Untitled Study")).strip()
     study_category = str(value_from_row(study, "Category")).strip()
@@ -2784,7 +2914,7 @@ Return only valid JSON:
     )
     print(f"Selected {len(final_tags)} TagLibrary tags: {final_tags}")
 
-    # Upload to YouTube as Unlisted for review, set thumbnail, playlist & comment
+    # Upload to YouTube as Unlisted for review, set thumbnail, playlist & Question-First comment + reply seed
     video_body = {
         "snippet": {
             "title": youtube_title,
@@ -2867,7 +2997,15 @@ Return only valid JSON:
             continue_study_block=continue_study_line,
         )
 
-    comment_status = post_youtube_comment(video_id, comment_body)
+    reply_seed_body = build_reply_seed_text(
+        study_title=study_title,
+        study_scripture=study_scripture,
+        is_short=is_short,
+        parent_study_url=parent_study_url,
+        related_dev_title=related_dev_title,
+        related_dev_url=related_dev_url,
+    )
+    comment_status = post_youtube_comment(video_id, comment_body, reply_seed_text=reply_seed_body)
 
     sheet_updates = [
         {"range": gspread.utils.rowcol_to_a1(target_row, YOUTUBE_URL_COL), "values": [[youtube_url]]},
