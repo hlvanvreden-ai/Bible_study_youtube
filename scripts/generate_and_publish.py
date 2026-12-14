@@ -874,9 +874,209 @@ def build_reply_seed_text(
     )
 
 
+def get_or_create_playlists_sheet():
+    """Return (or create) the 'Playlists' worksheet for tracking & customizing playlist SEO descriptions."""
+    try:
+        return spreadsheet.worksheet("Playlists")
+    except gspread.WorksheetNotFound:
+        ws = sheets_call_with_retry(spreadsheet.add_worksheet, title="Playlists", rows=40, cols=6)
+        sheets_call_with_retry(
+            ws.update,
+            "A1:F1",
+            [[
+                "Category",
+                "Playlist ID",
+                "Playlist URL",
+                "Synced Description",
+                "Custom Description Override",
+                "Last Synced (SAST)",
+            ]],
+        )
+        print("Created 'Playlists' worksheet for automated YouTube playlist SEO & episode tracking.")
+        return ws
+
+
+def read_playlist_sheet_row(pl_ws, category_name):
+    """Return (row_index, custom_override_text, saved_synced_desc) for category_name in 'Playlists'."""
+    rows = sheets_call_with_retry(pl_ws.get_all_values)
+    target = str(category_name or "").strip().casefold()
+    for idx, row in enumerate(rows[1:], start=2):
+        if row and str(row[0]).strip().casefold() == target:
+            synced_desc = str(row[3]).strip() if len(row) > 3 else ""
+            custom_desc = str(row[4]).strip() if len(row) > 4 else ""
+            return idx, custom_desc, synced_desc
+    return None, "", ""
+
+
+def upsert_playlist_sheet_row(pl_ws, row_idx, category_name, playlist_id, synced_description):
+    """Insert or update a category's metadata row in the 'Playlists' worksheet."""
+    pl_url = f"https://www.youtube.com/playlist?list={playlist_id}"
+    now_sast = datetime.now(SAST_TZ).isoformat(timespec="seconds")
+    if row_idx:
+        sheets_call_with_retry(
+            pl_ws.update,
+            f"B{row_idx}:D{row_idx}",
+            [[playlist_id, pl_url, synced_description]],
+        )
+        sheets_call_with_retry(
+            pl_ws.update,
+            f"F{row_idx}:F{row_idx}",
+            [[now_sast]],
+        )
+    else:
+        sheets_call_with_retry(
+            pl_ws.append_row,
+            [category_name, playlist_id, pl_url, synced_description, "", now_sast],
+            value_input_option="USER_ENTERED",
+        )
+
+
+def collect_category_devotionals(category_name, max_items=12):
+    """Gather all Published / Pending-Review full-length Devotionals in category_name from Sheet1."""
+    target = str(category_name or "").strip().casefold()
+    matches = []
+    for row_idx, rec in enumerate(records, start=2):
+        rec_cat = str(value_from_row(rec, "Category")).strip().casefold()
+        if rec_cat != target:
+            continue
+        fmt = str(value_from_row(rec, "Video Format", default="Devotional")).strip().casefold()
+        if "short" in fmt:
+            continue
+        status = str(value_from_row(rec, "Video Status")).strip().casefold()
+        if status not in ("published", "pending review", "review", "approved", "scheduled"):
+            continue
+        title = str(value_from_row(rec, "Title")).strip()
+        scripture = str(value_from_row(rec, "Scripture")).strip()
+        summary = str(value_from_row(rec, "Summary")).strip()
+        sched = str(value_from_row(rec, "Scheduled Date")).strip()
+        if title:
+            matches.append((sched, row_idx, title, scripture, summary))
+
+    matches.sort(key=lambda item: (item[0], item[1]))
+    return matches[:max_items]
+
+
+def build_playlist_seo_overview(category_name, playlist_title, category_studies):
+    """Generate a rich 2-paragraph SEO overview for a YouTube playlist series via Gemini (with fallback)."""
+    sample_topics = "\n".join(
+        f"- {title} ({scripture}): {summary[:140]}"
+        for _, _, title, scripture, summary in category_studies[:6]
+    ) or f"- Verse-by-verse Christian Bible studies exploring {playlist_title}."
+
+    seo_prompt = f"""
+You are a reverent, Christ-centred Bible teacher and YouTube SEO strategist writing the official description for a YouTube Bible study playlist series.
+
+Playlist Series Title: {playlist_title}
+Category: {category_name}
+Featured Studies in Series:
+{sample_topics}
+
+Requirements:
+- Write 2 warm, search-friendly paragraphs (120 to 170 words total) explaining the spiritual struggle this series answers, the biblical themes and Scriptures explored, and what viewers will gain by watching the series in order.
+- Use natural search phrases people type into YouTube (e.g., verse-by-verse Bible study, Christian devotional, spiritual growth, Scripture teaching).
+- End the second paragraph with a warm invitation to subscribe and watch the playlist in order.
+- Plain text only (no Markdown, no HTML, no bullet lists, no hashtags).
+
+Return only valid JSON:
+{{
+  "playlist_overview": "Paragraph 1...\\n\\nParagraph 2..."
+}}
+"""
+    try:
+        resp = generate_with_fallback(seo_prompt, max_attempts=3)
+        data = parse_json_response(resp.text)
+        overview = str(data.get("playlist_overview") or "").strip()
+        if len(overview) >= 60:
+            return overview
+    except Exception as exc:
+        print(f"WARNING: Gemini playlist SEO description generation failed ({exc}); using fallback.")
+
+    return (
+        f"Welcome to the {playlist_title} Bible study series—a verse-by-verse devotional journey designed to strengthen your walk with Christ and deepen your understanding of God's Word. "
+        f"Each study unpacks practical, Christ-centred truth from Scripture to bring clarity, peace, and spiritual maturity into your daily life.\n\n"
+        f"Watch these teachings in order to build a strong biblical foundation, and subscribe so you never miss the next study in this series."
+    )
+
+
+def ensure_playlist_details(playlist_id, playlist_title, category_name):
+    """
+    Ensure the YouTube playlist has a complete, SEO-rich description and dynamic
+    '📖 Studies in This Series' episode catalog via youtube.playlists().update,
+    respecting any manual 'Custom Description Override' entered in the 'Playlists' tab.
+    """
+    if not playlist_id or not category_name:
+        return
+
+    try:
+        pl_resp = youtube.playlists().list(part="snippet,status", id=playlist_id).execute()
+        items = pl_resp.get("items", [])
+        if not items:
+            return
+        pl_item = items[0]
+        snippet = pl_item.get("snippet", {})
+        status_obj = pl_item.get("status", {})
+        live_title = str(snippet.get("title") or playlist_title or category_name).strip()
+        live_desc = str(snippet.get("description") or "").strip()
+        privacy_status = str(status_obj.get("privacyStatus") or "public").strip()
+
+        pl_ws = get_or_create_playlists_sheet()
+        sheet_row_idx, custom_override, saved_synced_desc = read_playlist_sheet_row(pl_ws, category_name)
+
+        if custom_override:
+            final_description = custom_override
+        else:
+            category_studies = collect_category_devotionals(category_name, max_items=12)
+            # Reuse the existing narrative overview if already enriched; otherwise generate via Gemini
+            if "📖 Studies in This Series:" in live_desc:
+                narrative_overview = live_desc.split("📖 Studies in This Series:")[0].strip()
+            elif (
+                live_desc
+                and len(live_desc) >= 90
+                and not live_desc.lower().startswith("daily verse-by-verse bible studies and devotionals in ")
+            ):
+                narrative_overview = live_desc
+            else:
+                narrative_overview = build_playlist_seo_overview(category_name, live_title, category_studies)
+
+            if category_studies:
+                episode_lines = ["📖 Studies in This Series:"]
+                for ep_idx, (_, _, ep_title, ep_scripture, _) in enumerate(category_studies, start=1):
+                    verse_suffix = f" ({ep_scripture})" if ep_scripture else ""
+                    episode_lines.append(f"{ep_idx}. {ep_title}{verse_suffix}")
+                final_description = f"{narrative_overview}\n\n" + "\n".join(episode_lines)
+            else:
+                final_description = narrative_overview
+
+        # YouTube playlist descriptions allow up to 5,000 characters
+        final_description = final_description[:4900].strip()
+
+        if final_description != live_desc:
+            youtube.playlists().update(
+                part="snippet,status",
+                body={
+                    "id": playlist_id,
+                    "snippet": {
+                        "title": live_title,
+                        "description": final_description,
+                        "defaultLanguage": snippet.get("defaultLanguage") or "en",
+                    },
+                    "status": {
+                        "privacyStatus": privacy_status,
+                    },
+                },
+            ).execute()
+            print(f"Updated YouTube playlist '{live_title}' ({playlist_id}) SEO description & episode list.")
+
+        if final_description != saved_synced_desc or sheet_row_idx is None:
+            upsert_playlist_sheet_row(pl_ws, sheet_row_idx, category_name, playlist_id, final_description)
+
+    except Exception as exc:
+        print(f"WARNING: Could not update playlist details for '{category_name}' ({playlist_id}): {exc}")
+
+
 def resolve_playlist_for_category(category_name, auto_create=True):
     """
-    Resolve a Sheet Category (Column C) to (playlist_id, playlist_title).
+    Resolve a Sheet Category (Column C) to (playlist_id, playlist_title, was_newly_created).
     1. Checks explicit CATEGORY_PLAYLIST_IDS map (case-insensitive).
     2. Matches existing playlists on the authenticated YouTube channel.
     3. If not found and auto_create=True, automatically creates a new Public playlist
@@ -886,11 +1086,11 @@ def resolve_playlist_for_category(category_name, auto_create=True):
 
     cat_raw = str(category_name or "").strip()
     if not cat_raw:
-        return None, None
+        return None, None, False
 
     cat_key = cat_raw.casefold()
     if cat_key in CATEGORY_PLAYLIST_IDS:
-        return CATEGORY_PLAYLIST_IDS[cat_key], cat_raw
+        return CATEGORY_PLAYLIST_IDS[cat_key], cat_raw, False
 
     try:
         if _CHANNEL_PLAYLIST_CACHE is None:
@@ -915,19 +1115,19 @@ def resolve_playlist_for_category(category_name, auto_create=True):
 
         for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
             if pl_title.casefold() == cat_key:
-                return pl_id, pl_title
+                return pl_id, pl_title, False
 
         for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
             pl_lower = pl_title.casefold()
             if cat_key in pl_lower or pl_lower in cat_key:
-                return pl_id, pl_title
+                return pl_id, pl_title, False
 
         cat_tokens = {w for w in re.findall(r"[a-z0-9]+", cat_key) if len(w) >= 4}
         if cat_tokens:
             for pl_id, pl_title in _CHANNEL_PLAYLIST_CACHE:
                 pl_tokens = {w for w in re.findall(r"[a-z0-9]+", pl_title.casefold()) if len(w) >= 4}
                 if cat_tokens & pl_tokens:
-                    return pl_id, pl_title
+                    return pl_id, pl_title, False
 
         if auto_create:
             new_title = cat_raw[:150]
@@ -951,24 +1151,27 @@ def resolve_playlist_for_category(category_name, auto_create=True):
                 CATEGORY_PLAYLIST_IDS[cat_key] = new_pl_id
                 print(f"Created Public YouTube playlist '{new_title}' ({new_pl_id}); waiting 4s for indexing...")
                 time.sleep(4)
-                return new_pl_id, new_title
+                return new_pl_id, new_title, True
 
     except Exception as exc:
         print(f"WARNING: Could not resolve/create YouTube playlist for category '{cat_raw}': {exc}")
 
-    return None, None
+    return None, None, False
 
 
 def assign_video_to_category_playlist(video_id, category_name):
-    """Insert video_id into the YouTube playlist matching category_name and return a status string."""
+    """Insert video_id into the YouTube playlist matching category_name, enrich its SEO details, and return a status string."""
     cat_clean = str(category_name or "").strip()
     if not video_id or not cat_clean:
         return "Skipped (No Category)"
 
-    playlist_id, playlist_title = resolve_playlist_for_category(cat_clean, auto_create=True)
+    playlist_id, playlist_title, was_newly_created = resolve_playlist_for_category(cat_clean, auto_create=True)
     if not playlist_id:
         print(f"Could not resolve or create YouTube playlist for category '{cat_clean}'; skipping playlist routing.")
         return f"Unmatched ({cat_clean})"
+
+    ensure_playlist_details(playlist_id, playlist_title, cat_clean)
+    new_series_tag = " [NEW SERIES — Enable Official Series in YouTube]" if was_newly_created else ""
 
     last_err = ""
     for attempt in range(1, 4):
@@ -986,12 +1189,12 @@ def assign_video_to_category_playlist(video_id, category_name):
                 },
             ).execute()
             print(f"Added video {video_id} to YouTube playlist '{playlist_title}' ({playlist_id}).")
-            return f"Added: {playlist_title}"
+            return f"Added: {playlist_title}{new_series_tag}"
         except HttpError as exc:
             err_str = str(exc)
             if exc.resp.status == 409 or "playlistContainsDuplicate" in err_str:
                 print(f"Video {video_id} is already in playlist '{playlist_title}'.")
-                return f"Added: {playlist_title}"
+                return f"Added: {playlist_title}{new_series_tag}"
             last_err = err_str
             if attempt < 3 and exc.resp.status in (404, 500, 503):
                 wait_s = attempt * 4
@@ -1645,11 +1848,18 @@ for row_number, row in enumerate(records, start=2):
             {"range": gspread.utils.rowcol_to_a1(row_number, COMMENT_STATUS_COL), "values": [[comment_result]]}
         )
 
-    if row_category and not existing_playlist_status.casefold().startswith("added:"):
-        playlist_result = assign_video_to_category_playlist(video_id, row_category)
-        batch_updates.append(
-            {"range": gspread.utils.rowcol_to_a1(row_number, PLAYLIST_STATUS_COL), "values": [[playlist_result]]}
-        )
+    if row_category:
+        # Keep in-memory status synced so the playlist episode catalog reflects this Published study
+        row["Video Status"] = "Published"
+        if not existing_playlist_status.casefold().startswith("added:"):
+            playlist_result = assign_video_to_category_playlist(video_id, row_category)
+            batch_updates.append(
+                {"range": gspread.utils.rowcol_to_a1(row_number, PLAYLIST_STATUS_COL), "values": [[playlist_result]]}
+            )
+        else:
+            pl_id, pl_title, _ = resolve_playlist_for_category(row_category, auto_create=False)
+            if pl_id:
+                ensure_playlist_details(pl_id, pl_title, row_category)
 
     sheets_call_with_retry(sheet.batch_update, batch_updates)
     print(f"Row {row_number} ('{row_title}') is now Public on YouTube and marked 'Published' ({published_sast}).")
@@ -2608,8 +2818,9 @@ def render_and_stage_row(target_row, study):
     """
     Render a single study row (Devotional or Short) with Fast-Cut Slide 1 Hook Pacing,
     generate A/B title & thumbnail variants, upload to YouTube as Unlisted,
-    route to category playlist, post Question-First comment + reply seed, update Sheet1
-    to Pending Review, send the Gmail review alert, and return (youtube_url, is_short).
+    route to category playlist (and sync playlist SEO details), post Question-First
+    comment + reply seed, update Sheet1 to Pending Review, send the Gmail review alert,
+    and return (youtube_url, is_short).
     """
     study_title = str(value_from_row(study, "Title", default="Untitled Study")).strip()
     study_category = str(value_from_row(study, "Category")).strip()
@@ -3074,8 +3285,11 @@ Return only valid JSON:
         except Exception as thumb_err:
             print(f"WARNING: Custom thumbnail upload failed (video still uploaded): {thumb_err}")
 
-    playlist_status = assign_video_to_category_playlist(video_id, study_category)
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+    # Sync in-memory status before playlist routing so the playlist episode catalog includes this study
+    study["YouTube URL"] = youtube_url
+    study["Video Status"] = "Pending Review"
+    playlist_status = assign_video_to_category_playlist(video_id, study_category)
 
     if is_short and parent_study_url and parent_study_url != youtube_url:
         final_social_post = (
@@ -3139,9 +3353,7 @@ Return only valid JSON:
 
     sheets_call_with_retry(sheet.batch_update, sheet_updates)
 
-    # Keep in-memory study dictionary synced for immediate child Short parent-title resolution
-    study["YouTube URL"] = youtube_url
-    study["Video Status"] = "Pending Review"
+    # Keep remaining in-memory study fields synced for immediate child Short parent-title resolution
     study["Social Post"] = final_social_post
     study["Comment Status"] = comment_status
     study["Playlist Status"] = playlist_status
