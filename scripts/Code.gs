@@ -24,6 +24,7 @@ function onOpen() {
     .addItem("🚀 Run Full Pipeline in One Go", "runFullPipelineOneGo")
     .addSeparator()
     .addItem("1. Fetch New Studies from NotebookLM", "manualFetchFromNotebook")
+    .addItem("1b. Sync Studies from Google Drive Inbox", "manualSyncDriveStudies")
     .addItem("2. Prepare Render Metadata (Creative Brief & Slides)", "manualPrepareMetadata")
     .addItem("3. Render Next Video (Unlisted)", "manualRunCompletePipeline")
     .addItem("4. Send Approval Emails (Review → Pending Review)", "manualSendApprovalEmails")
@@ -31,6 +32,7 @@ function onOpen() {
     .addSeparator()
     .addItem("Fill Missing Ready Dates & Templates (SAST)", "fillMissingReadyDates")
     .addItem("Reset Template Rotation to Row 2", "resetTemplateCounter")
+    .addItem("Reset Background & Music Rotation Only", "resetMediaCounters")
     .addSeparator()
     .addItem("⚙️ Enable Automated Trigger (Every 6h)", "setupAutomaticTriggers")
     .addItem("🛑 Disable Automated Triggers", "removeAutomaticTriggers")
@@ -38,30 +40,108 @@ function onOpen() {
 }
 
 /**
+ * Rebalances all 'Ready' rows so each study gets its own unique day (1 per day):
+ * - Any newly fetched rows (row > priorityFromRow) get TODAY (+30 mins SAST) first.
+ * - Remaining 'Ready' rows are spaced 1 per day (+1 day, +2 days, ...) at 06:00:00+02:00.
+ * - Skips any calendar days already claimed by Approved / Pending Review / Scheduled rows.
+ */
+function assignOnePerDayDates(sheet, priorityFromRow) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, SAST_TIMEZONE, "yyyy-MM-dd");
+
+  const usedDays = new Set();
+  const readyRows = [];
+
+  for (let r = 2; r <= lastRow; r++) {
+    const titleVal = String(sheet.getRange(r, 2).getValue() || "").trim();
+    if (!titleVal) continue;
+
+    const status = String(sheet.getRange(r, 7).getValue() || "").trim().toLowerCase();
+    const rawDate = sheet.getRange(r, 8).getValue();
+    const dateStr = rawDate instanceof Date ? formatSAST(rawDate) : String(rawDate || "").trim();
+
+    if (status === "approved" || status === "pending review" || status === "scheduled") {
+      if (dateStr.length >= 10) usedDays.add(dateStr.substring(0, 10));
+    } else if (status === "ready") {
+      readyRows.push({
+        row: r,
+        isNewToday: Boolean(priorityFromRow && r > priorityFromRow),
+        currentDate: dateStr,
+      });
+    }
+  }
+
+  if (readyRows.length === 0) return;
+
+  // Prioritize newly fetched rows today first, then order remaining Ready rows from top to bottom
+  readyRows.sort((a, b) => {
+    if (a.isNewToday !== b.isNewToday) return a.isNewToday ? -1 : 1;
+    return a.row - b.row;
+  });
+
+  let dayOffset = 0;
+
+  for (let i = 0; i < readyRows.length; i++) {
+    const item = readyRows[i];
+
+    let candidateDateObj;
+    let candidateDayStr;
+    while (true) {
+      candidateDateObj = new Date(now.getTime() + dayOffset * 24 * 60 * 60 * 1000);
+      candidateDayStr = Utilities.formatDate(candidateDateObj, SAST_TIMEZONE, "yyyy-MM-dd");
+      dayOffset++;
+      if (!usedDays.has(candidateDayStr)) {
+        usedDays.add(candidateDayStr);
+        break;
+      }
+    }
+
+    let assignedTimestamp;
+    if (candidateDayStr === todayStr) {
+      assignedTimestamp = formatSAST(new Date(now.getTime() + 30 * 60 * 1000));
+    } else {
+      assignedTimestamp = `${candidateDayStr}T06:00:00+02:00`;
+    }
+
+    sheet.getRange(item.row, 8).setValue(assignedTimestamp);
+  }
+}
+
+/**
  * Runs the entire end-to-end pipeline in sequence:
  * 1. Fetches new studies from NotebookLM via GitHub Actions
- * 2. Prepares render metadata (Creative Brief, Slide Breakdown, Themes, Media)
- * 3. Triggers Stage 1 video rendering & Unlisted YouTube upload + Review Email
+ * 2. Promotes unstarted rows to Ready, prioritizes today's new study, spaces 1 per day, & rotates media
+ * 3. Triggers metadata enrichment & Stage 1 video rendering + Review Email
  */
 function runFullPipelineOneGo() {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Sheet1");
+  if (!sheet) {
+    throw new Error("Sheet1 not found in active spreadsheet.");
+  }
   const initialLastRow = sheet.getLastRow();
+
+  syncStudiesFromDriveInbox(true);
 
   // Step 1: Trigger NotebookLM sync on GitHub Actions
   dispatchGitHubEvent("fetch_notebook_studies", true);
 
-  // Wait up to 45 seconds for GitHub Actions to append any new studies (polling every 5s)
-  for (let attempt = 0; attempt < 9; attempt++) {
+  // Wait up to 90 seconds for GitHub Actions to spin up and append new studies (polling every 5s)
+  for (let attempt = 0; attempt < 18; attempt++) {
     Utilities.sleep(5000);
     SpreadsheetApp.flush();
     if (sheet.getLastRow() > initialLastRow) {
+      // Give multi-row batch appends 3 extra seconds to finish writing all rows
+      Utilities.sleep(3000);
+      SpreadsheetApp.flush();
       break;
     }
   }
 
-  // Step 2: Prepare all blank/Not Started rows with Templates + Drive Media & Metadata
+  // Step 2: Prepare all blank/Not Started rows with Templates (Voice rotation) + Drive Media
   const lastRow = sheet.getLastRow();
-  const sastDate = formatSAST(new Date(Date.now() + 30 * 60 * 1000));
   let preparedCount = 0;
   let lastMedia = null;
 
@@ -70,38 +150,45 @@ function runFullPipelineOneGo() {
     if (!titleVal) continue;
 
     const statusCell = sheet.getRange(r, 7);
-    const dateCell = sheet.getRange(r, 8);
+    const voiceCell = sheet.getRange(r, 14);
     const musicCell = sheet.getRange(r, 15);
     const bgCell = sheet.getRange(r, 16);
     const status = String(statusCell.getValue() || "").trim();
 
     if (status === "" || status === "Not Started") {
       statusCell.setValue("Ready");
-      if (!dateCell.getValue()) dateCell.setValue(sastDate);
     }
 
     if (
       String(statusCell.getValue()).trim() === "Ready" &&
-      (!musicCell.getValue() || !bgCell.getValue())
+      (!voiceCell.getValue() || !musicCell.getValue() || !bgCell.getValue())
     ) {
       lastMedia = applyTemplateAndDriveMedia(sheet, r);
       preparedCount++;
     }
   }
 
-  // Step 2b: Trigger Python preparation metadata script workflow
+  // Step 2b: Space all Ready rows 1-per-day, giving any newly fetched study today's priority slot
+  assignOnePerDayDates(sheet, initialLastRow);
+
+  // Step 2c: Trigger Python preparation metadata script workflow
   dispatchGitHubEvent("prepare_study_metadata", true);
+
+  // Pause 3 seconds so GitHub registers prepare_study_metadata in the concurrency queue first
+  Utilities.sleep(3000);
 
   // Step 3: Trigger Stage 1 Video Render & Review Email
   dispatchGitHubEvent("build_daily_video", true);
 
   const mediaInfo = lastMedia
-    ? `\nBackground: ${lastMedia.bgFileName || "Preset"}\nSoundtrack: ${lastMedia.musicFileName || "Preset"}`
+    ? `\nBackground: ${lastMedia.bgFileName || "Preset"} (${lastMedia.bgCount || 0} in Drive)\n` +
+      `Soundtrack: ${lastMedia.musicFileName || "Preset"} (${lastMedia.musicCount || 0} in Drive)`
     : "";
 
   safeNotify(
     `🚀 Full Pipeline Triggered!\n` +
       `Rows prepared: ${preparedCount}\n` +
+      `Scheduled 1 study per day (today's new study prioritized).\n` +
       `GitHub Actions is running metadata preparation and rendering your video shortly.${mediaInfo}`
   );
 }
@@ -167,45 +254,64 @@ function getNextRotatedDriveMedia() {
   };
 }
 
+/**
+ * Cycles through the "Templates" sheet (last used + 1, wrapping back to row 2)
+ * to populate Voice Style (Col N) and any blank template presets, leaving Col O
+ * and Col P blank so Python rotates fresh Drive assets via _PipelineState.
+ */
 function applyTemplateAndDriveMedia(sheet, targetRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tplSheet = ss.getSheetByName("Templates");
   const props = PropertiesService.getScriptProperties();
 
-  if (tplSheet && tplSheet.getLastRow() >= 2) {
-    const tplLastRow = tplSheet.getLastRow();
-    let nextTplRow = parseInt(props.getProperty("LAST_TEMPLATE_ROW") || "2", 10);
-    if (nextTplRow < 2 || nextTplRow > tplLastRow) nextTplRow = 2;
+  const briefCell = sheet.getRange(targetRow, 11);  // Col K: Creative Brief
+  const themeCell = sheet.getRange(targetRow, 13);  // Col M: Visual Theme
+  const voiceCell = sheet.getRange(targetRow, 14);  // Col N: Voice Style
 
-    const tplValues = tplSheet.getRange(nextTplRow, 11, 1, 6).getValues()[0];
-    for (let offset = 0; offset < 6; offset++) {
-      const cell = sheet.getRange(targetRow, 11 + offset);
-      if (!cell.getValue() && tplValues[offset]) {
-        cell.setValue(tplValues[offset]);
+  if (tplSheet && tplSheet.getLastRow() >= 2) {
+    const lastRow = tplSheet.getLastRow();
+    const allRows = tplSheet.getRange(2, 1, lastRow - 1, 16).getValues();
+    const validRows = [];
+
+    for (let i = 0; i < allRows.length; i++) {
+      const r = allRows[i];
+      const voiceCandidate = String(r[13] || r[3] || "").trim();
+      const briefCandidate = String(r[10] || r[1] || "").trim();
+      const themeCandidate = String(r[12] || r[2] || "").trim();
+      if (voiceCandidate || briefCandidate || themeCandidate) {
+        validRows.push({
+          rowNum: i + 2,
+          brief: briefCandidate,
+          theme: themeCandidate,
+          voice: voiceCandidate,
+        });
       }
     }
 
-    const followingTplRow = nextTplRow + 1 > tplLastRow ? 2 : nextTplRow + 1;
-    props.setProperty("LAST_TEMPLATE_ROW", String(followingTplRow));
+    if (validRows.length > 0) {
+      let lastUsedRow = parseInt(props.getProperty("LAST_TEMPLATE_ROW") || "1", 10);
+      let chosen = validRows.find((item) => item.rowNum > lastUsedRow) || validRows[0];
+
+      if (!String(briefCell.getValue() || "").trim() && chosen.brief) {
+        briefCell.setValue(chosen.brief);
+      }
+      if (!String(themeCell.getValue() || "").trim() && chosen.theme) {
+        themeCell.setValue(chosen.theme);
+      }
+      if (!String(voiceCell.getValue() || "").trim() && chosen.voice) {
+        voiceCell.setValue(chosen.voice);
+      }
+
+      props.setProperty("LAST_TEMPLATE_ROW", String(chosen.rowNum));
+    }
   }
 
-  const themeCell = sheet.getRange(targetRow, 13);
-  if (!themeCell.getValue()) themeCell.setValue("navy_gold");
+  if (!String(themeCell.getValue() || "").trim()) themeCell.setValue("navy_gold");
+  if (!String(voiceCell.getValue() || "").trim()) voiceCell.setValue("en-PH-JamesNeural");
 
-  const voiceCell = sheet.getRange(targetRow, 14);
-  if (!voiceCell.getValue()) voiceCell.setValue("Luke");
-
-  const musicCell = sheet.getRange(targetRow, 15);
-  const bgCell = sheet.getRange(targetRow, 16);
-  let media = null;
-
-  if (!musicCell.getValue() || !bgCell.getValue()) {
-    media = getNextRotatedDriveMedia();
-    if (!musicCell.getValue() && media.musicFileId) musicCell.setValue(media.musicFileId);
-    if (!bgCell.getValue() && media.bgFileId) bgCell.setValue(media.bgFileId);
-  }
-
-  return media;
+  // Leave Col O (Music Track) and Col P (Background Image) blank so Python rotates
+  // dynamically at render time using _PipelineState (LAST_BG_INDEX & LAST_MUSIC_INDEX).
+  return null;
 }
 
 /**
@@ -216,7 +322,7 @@ function manualFetchFromNotebook() {
 }
 
 /**
- * Menu Step 2: Populate Creative Brief, Slide Breakdown, Visual Theme, Voice, Music & Background.
+ * Menu Step 2: Populate Creative Brief, Slide Breakdown, Visual Theme.
  */
 function manualPrepareMetadata() {
   dispatchGitHubEvent("prepare_study_metadata", false);
@@ -265,30 +371,56 @@ function triggerGitHubAction(silent = false) {
 }
 
 function dispatchGitHubEvent(eventType, silent = false) {
-  const GITHUB_PAT = PropertiesService.getScriptProperties().getProperty("GITHUB_PAT");
+  const GITHUB_PAT = String(
+    PropertiesService.getScriptProperties().getProperty("GITHUB_PAT") || ""
+  ).trim();
   if (!GITHUB_PAT) {
     if (!silent) safeNotify("Error: GITHUB_PAT is missing in Project Settings > Script Properties.");
     throw new Error("GITHUB_PAT is missing in Script Properties.");
   }
 
-  const url = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/dispatches`;
+  const owner = String(REPO_OWNER).trim();
+  const repo = String(REPO_NAME).trim();
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/dispatches`;
+
   const options = {
     method: "post",
     contentType: "application/json",
     headers: {
       Authorization: `Bearer ${GITHUB_PAT}`,
-      Accept: "application/vnd.github.v3+json",
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "BibleStudyAppsScript/1.0",
     },
-    payload: JSON.stringify({ event_type: eventType }),
+    payload: JSON.stringify({ event_type: String(eventType).trim() }),
+    muteHttpExceptions: true,
   };
 
-  try {
-    UrlFetchApp.fetch(url, options);
-    if (!silent) safeNotify(`GitHub Action (${eventType}) triggered successfully!`);
-  } catch (err) {
-    if (!silent) safeNotify("Error triggering GitHub: " + err.message);
-    throw err;
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = UrlFetchApp.fetch(url, options);
+      const code = response.getResponseCode();
+      if (code >= 200 && code < 300) {
+        if (!silent) safeNotify(`GitHub Action (${eventType}) triggered successfully!`);
+        return;
+      }
+      lastError = `HTTP ${code}: ${response.getContentText()}`;
+      // Do not retry auth/not-found errors (401, 403, 404, 422)
+      if (code >= 400 && code < 500 && code !== 429) {
+        break;
+      }
+    } catch (err) {
+      lastError = err.message || String(err);
+    }
+
+    if (attempt < 3) {
+      Utilities.sleep(attempt * 2000);
+    }
   }
+
+  if (!silent) safeNotify("Error triggering GitHub: " + lastError);
+  throw new Error("GitHub dispatch failed: " + lastError);
 }
 
 function fillMissingReadyDates() {
@@ -296,7 +428,6 @@ function fillMissingReadyDates() {
   const lastRow = sheet.getLastRow();
   if (lastRow < 2) return;
 
-  const sastDate = formatSAST(new Date(Date.now() + 30 * 60 * 1000));
   let updatedCount = 0;
   let lastMedia = null;
 
@@ -305,42 +436,51 @@ function fillMissingReadyDates() {
     if (!titleVal) continue;
 
     const statusCell = sheet.getRange(r, 7);
-    const dateCell = sheet.getRange(r, 8);
+    const voiceCell = sheet.getRange(r, 14);
     const musicCell = sheet.getRange(r, 15);
     const bgCell = sheet.getRange(r, 16);
     const status = String(statusCell.getValue() || "").trim();
 
     if (status === "" || status === "Not Started") {
       statusCell.setValue("Ready");
-      if (!dateCell.getValue()) dateCell.setValue(sastDate);
     }
 
     if (
       String(statusCell.getValue()).trim() === "Ready" &&
-      (!musicCell.getValue() || !bgCell.getValue())
+      (!voiceCell.getValue() || !musicCell.getValue() || !bgCell.getValue())
     ) {
       lastMedia = applyTemplateAndDriveMedia(sheet, r);
       updatedCount++;
     }
   }
 
-  if (lastMedia) {
-    safeNotify(
-      `Updated ${updatedCount} Ready row(s).\n` +
-        `Drive Backgrounds found: ${lastMedia.bgCount} (Selected: ${lastMedia.bgFileName || "NONE"})\n` +
-        `Drive Soundtracks found: ${lastMedia.musicCount} (Selected: ${lastMedia.musicFileName || "NONE"})`
-    );
+  // Enforce 1 study per day across all Ready rows
+  assignOnePerDayDates(sheet, 0);
+
+  if (updatedCount > 0) {
+    const mediaMsg = lastMedia
+      ? `\nDrive Backgrounds found: ${lastMedia.bgCount} (Last selected: ${lastMedia.bgFileName || "NONE"})\n` +
+        `Drive Soundtracks found: ${lastMedia.musicCount} (Last selected: ${lastMedia.musicFileName || "NONE"})`
+      : "";
+    safeNotify(`Updated ${updatedCount} Ready row(s) and spaced Ready dates 1 per day.${mediaMsg}`);
   } else {
-    safeNotify("All Ready rows already have dates, templates, and Drive media assigned.");
+    safeNotify("Rebalanced Ready dates to 1 study per day (all Voice Styles and Drive media already assigned).");
   }
 }
 
 function resetTemplateCounter() {
   const props = PropertiesService.getScriptProperties();
-  props.setProperty("LAST_TEMPLATE_ROW", "2");
+  props.setProperty("LAST_TEMPLATE_ROW", "1");
   props.setProperty("LAST_BG_INDEX", "-1");
   props.setProperty("LAST_MUSIC_INDEX", "-1");
   safeNotify("Template row rotation reset to Row 2, and Drive image/soundtrack counters reset.");
+}
+
+function resetMediaCounters() {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty("LAST_BG_INDEX", "-1");
+  props.setProperty("LAST_MUSIC_INDEX", "-1");
+  safeNotify("Drive background image and soundtrack counters reset to start from the first file.");
 }
 
 function setupAutomaticTriggers() {
@@ -392,18 +532,94 @@ function onEdit(e) {
   }
 }
 
+/**
+ * Serves the Multi-Card HTML Review Dashboard showing all rows in "Pending Review",
+ * AND handles direct ?row=X&action=approve|reject clicks from Gmail review alerts.
+ */
 function doGet(e) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Sheet1");
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("Sheet1");
+  const params = (e && e.parameter) ? e.parameter : {};
+  const FALLBACK_EXEC_URL = "https://script.google.com/macros/s/AKfycbyt-FRUfCirWOXe2J-mIf_UIMdDkfBpLsgoaQv_XQUlTqSIDy6eMPH7-dZj5Ma4D9Fm8A/exec";
+
+  // 1. Handle direct Approve / Reject action links clicked from Gmail notification emails
+  if (params.row && params.action) {
+    const targetRow = parseInt(params.row, 10);
+    const action = String(params.action).trim().toLowerCase();
+    if (targetRow >= 2 && (action === "approve" || action === "reject")) {
+      const resultMsg = processReviewDecision(
+        targetRow,
+        action === "approve" ? "approve" : "disapprove",
+        params.feedback || ""
+      );
+      const title = String(sheet.getRange(targetRow, 2).getValue() || "Untitled Study");
+      const queueUrl = ScriptApp.getService().getUrl() || FALLBACK_EXEC_URL;
+
+      const htmlResponse = `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <base target="_top">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Review Decision Recorded</title>
+          <style>
+            body { font-family: 'Segoe UI', Arial, sans-serif; background: #0f172a; color: #f8fafc; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 20px; }
+            .box { background: #1e293b; border: 1px solid #334155; border-radius: 14px; max-width: 480px; width: 100%; padding: 28px; text-align: center; box-shadow: 0 12px 28px rgba(0,0,0,0.45); }
+            h2 { color: #f4ead4; margin-top: 0; }
+            p { color: #cbd5e1; font-size: 15px; line-height: 1.5; }
+            a.btn { display: inline-block; margin-top: 18px; background: #2563eb; color: #fff; text-decoration: none; padding: 12px 20px; border-radius: 8px; font-weight: bold; }
+          </style>
+        </head>
+        <body>
+          <div class="box">
+            <h2>${title} (Row ${targetRow})</h2>
+            <p style="color:#38bdf8;font-weight:bold;">${resultMsg}</p>
+            <p style="font-size:13px;color:#94a3b8;">You can safely close this tab, or open the full queue below.</p>
+            <a class="btn" href="${queueUrl}" target="_top">Open Full Approval Queue</a>
+          </div>
+        </body>
+        </html>
+      `;
+      return HtmlService.createHtmlOutput(htmlResponse)
+        .setTitle("Bible Study Review Decision")
+        .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+        .addMetaTag("viewport", "width=device-width, initial-scale=1");
+    }
+  }
+
+  // 2. Gather all rows currently in "Pending Review"
   const data = sheet.getDataRange().getValues();
   const pendingItems = [];
 
   for (let i = 1; i < data.length; i++) {
-    const status = String(data[i][6] || "").trim().toLowerCase();
+    const status = String(data[i][6] || "").trim().toLowerCase(); // Column G: Video Status
     if (status === "pending review") {
-      const rawDate = data[i][7];
-      const scheduledDate = rawDate instanceof Date ? formatSAST(rawDate) : String(rawDate);
-      const ytUrl = String(data[i][9] || "").trim();
-      const videoId = ytUrl.split("/").pop().split("?")[0];
+      const rawDate = data[i][7]; // Column H: Scheduled Date
+      const scheduledDate = rawDate instanceof Date
+        ? Utilities.formatDate(rawDate, "Africa/Johannesburg", "yyyy-MM-dd'T'HH:mm:ss'+02:00'")
+        : String(rawDate || "");
+      const ytUrl = String(data[i][9] || "").trim(); // Column J: YouTube URL
+      const videoId = extractYouTubeId(ytUrl);
+
+      const videoFormat = String(data[i][8] || "").trim().toLowerCase(); // Column I: Video Format
+      const isShort = videoFormat === "short";
+      const detailsText = String(data[i][5] || ""); // Column F: Details
+      const briefText = String(data[i][10] || ""); // Column K: Creative Brief
+      const parentMatch = (detailsText + " " + briefText).match(
+        /https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?[^\s"'<>]+|shorts\/[A-Za-z0-9_-]{11})|youtu\.be\/[A-Za-z0-9_-]{11})/
+      );
+      const parentUrl = isShort && parentMatch ? parentMatch[0].replace(/[.,;:!?)\]}]+$/, "") : "";
+      const parentId = extractYouTubeId(parentUrl);
+
+      let parentTitle = "";
+      if (parentId) {
+        for (let r = 1; r < data.length; r++) {
+          if (extractYouTubeId(data[r][9]) === parentId) {
+            parentTitle = String(data[r][1] || "").trim();
+            break;
+          }
+        }
+      }
 
       pendingItems.push({
         row: i + 1,
@@ -413,31 +629,57 @@ function doGet(e) {
         scheduledDate: scheduledDate,
         videoId: videoId,
         ytUrl: ytUrl,
+        socialPost: String(data[i][16] || ""),
+        isShort: isShort,
+        studioEditUrl: videoId ? "https://studio.youtube.com/video/" + videoId + "/edit" : "",
+        parentId: parentId,
+        parentTitle: parentTitle || "Parent Full Devotional"
       });
     }
   }
 
   pendingItems.reverse();
+
   const template = HtmlService.createTemplateFromFile("ReviewPage");
   template.pendingItems = pendingItems;
 
   return template
     .evaluate()
     .setTitle("Bible Study Video Approvals (" + pendingItems.length + ")")
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
     .addMetaTag("viewport", "width=device-width, initial-scale=1");
 }
 
+/**
+ * Extracts a clean 11-character YouTube Video ID from watch, youtu.be, or shorts URLs.
+ */
+function extractYouTubeId(url) {
+  const str = String(url || "").trim();
+  if (!str) return "";
+  const match = str.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([A-Za-z0-9_-]{11})/);
+  if (match) return match[1];
+  if (/^[A-Za-z0-9_-]{11}$/.test(str)) return str;
+  return "";
+}
+
+/**
+ * Handles Approve or Reject button clicks for an individual card in the Approval Queue.
+ */
 function processReviewDecision(row, decision, feedback) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Sheet1");
   if (decision === "approve") {
     sheet.getRange(row, 7).setValue("Approved");
-    triggerGitHubAction(true);
+    if (typeof triggerGitHubAction === "function") {
+      triggerGitHubAction(true); // Silent repository_dispatch -> build_daily_video (Stage 2)
+    }
     return "✅ Approved! GitHub Actions is now scheduling Row " + row + " on YouTube.";
   } else {
     sheet.getRange(row, 7).setValue("Rejected");
-    if (feedback) {
+    if (feedback && String(feedback).trim()) {
       const currentBrief = String(sheet.getRange(row, 11).getValue() || "");
-      sheet.getRange(row, 11).setValue(currentBrief + " | Revision: " + feedback);
+      sheet.getRange(row, 11).setValue(
+        (currentBrief ? currentBrief + " | " : "") + "Revision: " + String(feedback).trim()
+      );
     }
     return "❌ Rejected. Revision notes saved to Column K.";
   }
