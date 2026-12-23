@@ -2016,7 +2016,24 @@ def clean_narration(raw_text):
     return " ...\n\n".join(paragraphs)
 
 
-async def synthesize_voiceover(text, output_path, voice_name="en-PH-JamesNeural"):
+def normalize_edge_tts_rate(raw_rate, default="-6%"):
+    """
+    Normalize a speech-rate string (e.g., '0%', '-8%', '+4%') so it always conforms
+    to Edge TTS's signed percentage requirement ('+0%', '-8%', '+4%').
+    """
+    val = str(raw_rate or "").strip()
+    match = re.fullmatch(r"([+-]?)(\d+)%", val)
+    if not match:
+        return default
+    sign, digits = match.group(1), match.group(2)
+    num = int(digits)
+    if num == 0:
+        return "+0%"
+    clamped = min(num, 50)
+    return f"{sign or '+'}{clamped}%"
+
+
+async def synthesize_voiceover(text, output_path, voice_name="en-PH-JamesNeural", speech_rate="-6%"):
     """
     Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
     (in seconds) so burned-in phrase captions, slide transitions, and audio ducking stay synchronized.
@@ -2025,17 +2042,18 @@ async def synthesize_voiceover(text, output_path, voice_name="en-PH-JamesNeural"
     if not cleaned:
         raise RuntimeError("Narration was empty after text cleanup.")
     fallback_voice = VOICE_FALLBACKS.get(voice_name, "en-US-AndrewNeural")
+    safe_rate = normalize_edge_tts_rate(speech_rate, default="-6%")
 
     for attempt in range(1, 5):
         voice = voice_name if attempt <= 2 else fallback_voice
         try:
             if os.path.exists(output_path):
                 os.remove(output_path)
-            print(f"Synthesizing voiceover ({voice}, rate='-6%'), attempt {attempt}/4...")
+            print(f"Synthesizing voiceover ({voice}, rate='{safe_rate}'), attempt {attempt}/4...")
             communicator = edge_tts.Communicate(
                 cleaned,
                 voice,
-                rate="-6%",
+                rate=safe_rate,
             )
             word_events = []
             with open(output_path, "wb") as audio_file:
@@ -2816,11 +2834,11 @@ def build_ducked_music_track(
 # --- 5. STAGE 1 RENDERER: RENDER, UPLOAD UNLISTED & SEND REVIEW NOTIFICATION ---
 def render_and_stage_row(target_row, study):
     """
-    Render a single study row (Devotional or Short) with Fast-Cut Slide 1 Hook Pacing,
-    generate A/B title & thumbnail variants, upload to YouTube as Unlisted,
-    route to category playlist (and sync playlist SEO details), post Question-First
-    comment + reply seed, update Sheet1 to Pending Review, send the Gmail review alert,
-    and return (youtube_url, is_short).
+    Render a single study row (Devotional or Short) with Presentation-Style Blueprinting,
+    dynamic Edge-TTS speech rate, Fast-Cut Slide 1 Hook Pacing, generate A/B title &
+    thumbnail variants, upload to YouTube as Unlisted, route to category playlist (and
+    sync playlist SEO details), post Question-First comment + reply seed, update Sheet1
+    to Pending Review, send the Gmail review alert, and return (youtube_url, is_short).
     """
     study_title = str(value_from_row(study, "Title", default="Untitled Study")).strip()
     study_category = str(value_from_row(study, "Category")).strip()
@@ -2839,9 +2857,22 @@ def render_and_stage_row(target_row, study):
     background_ref = str(value_from_row(study, "Background Image")).strip()
     mix_level_raw = str(value_from_row(study, "Mix Level", default="Balanced")).strip()
 
+    # Extract optional [Speech Rate: -8%] tag embedded by Code.gs (or optional "Speech Rate" column)
+    speech_rate_col = str(value_from_row(study, "Speech Rate")).strip()
+    rate_match = re.search(r"\[Speech Rate:\s*([+-]?\d+%)\s*\]", creative_brief, flags=re.IGNORECASE)
+    speech_rate = normalize_edge_tts_rate(
+        speech_rate_col or (rate_match.group(1) if rate_match else "-6%"),
+        default="-6%",
+    )
+    # Strip technical rate tag from the Creative Brief text sent to Gemini
+    clean_creative_brief = re.sub(
+        r"\s*\[Speech Rate:\s*[+-]?\d+%\s*\]", "", creative_brief, flags=re.IGNORECASE
+    ).strip()
+
     print(
         f"Rendering row {target_row}: {study_title} ({video_format} | "
-        f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'})."
+        f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'} | "
+        f"Speech Rate: {speech_rate})."
     )
 
     local_background, used_bg_file_id = download_drive_asset(
@@ -2882,16 +2913,29 @@ def render_and_stage_row(target_row, study):
         if is_short
         else "3 to 4 minutes, approximately 450-550 words across 4 to 5 slides."
     )
-    slide_count_guidance = (
-        "2 distinct slides (1: Tension & Anchor Verse, 2: Breakthrough & Open-Loop Call to Full Study)"
-        if is_short
-        else "4 to 5 distinct slides (1: Fast-Cut 8-11s Relatable Tension Hook, 2: Scripture Anchor, 3: Core Truth / Word Insight, 4: Daily Application, 5: Closing Prayer & Next Study Bridge)"
-    )
+
+    if is_short:
+        slide_count_guidance = (
+            "2 distinct slides (1: Tension & Anchor Verse, 2: Breakthrough & Open-Loop Call to Full Study)"
+        )
+    elif slide_breakdown:
+        slide_count_guidance = (
+            f"4 to 5 distinct slides following the exact structure and custom slide labels in this Slide Breakdown: "
+            f"{slide_breakdown}"
+        )
+    else:
+        slide_count_guidance = (
+            "4 to 5 distinct slides whose structure, flow, and custom uppercase kickers strictly match "
+            "the Presentation Style in the Creative Brief below (do NOT default to generic labels like "
+            "'TODAY'S FOCUS', 'CORE TRUTH', or 'DAILY WALK' when a distinct presentation style is specified)"
+        )
+
     slide_breakdown_line = (
-        f"Optional slide breakdown guidance: {slide_breakdown}\n"
+        f"Mandatory Slide Breakdown (use these exact slide roles/kickers): {slide_breakdown}\n"
         if slide_breakdown
         else ""
     )
+
     format_title_guidance = (
         "Write a punchy, curiosity-driven Shorts title under 60 characters focusing on one surprising biblical insight + Scripture (e.g., 'Why God Delays Answering | Psalm 62')."
         if is_short
@@ -2911,7 +2955,7 @@ def render_and_stage_row(target_row, study):
         else ""
     )
     devotional_outro_bridge_line = (
-        f"* Spoken Outro Bridge: Right after the closing prayer at the end of the final slide's narration, "
+        f"* Spoken Outro Bridge: Right after the closing line/prayer at the end of the final slide's narration, "
         f"add a warm 1-sentence invitation inviting the listener to continue their study in the video linked in the description, "
         f"'{related_dev_title}' (never read a raw URL aloud).\n"
         if (not is_short and related_dev_title)
@@ -2920,15 +2964,17 @@ def render_and_stage_row(target_row, study):
 
     prompt = f"""
 You are a reverent, Christ-centred Bible teacher and YouTube strategist creating a {video_format} devotional.
-Write a cohesive, warm spoken script and high-CTR packaging based only on the Bible study supplied below.
+Write a cohesive spoken script and high-CTR packaging based only on the Bible study supplied below.
 
-Creative direction: {creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
+MANDATORY PRESENTATION STYLE (Creative Brief — this dictates HOW you open, structure, pace, and close the video):
+{clean_creative_brief or "Warm, reverent, clear teaching ending with a short prayer."}
 {slide_breakdown_line}Target length: {length_guidance}
 
 Approved TagLibrary Database (choose ONLY from this exact list):
 [{approved_tags_csv}]
 
 Requirements:
+* Presentation Style Fidelity: Treat the Creative Brief above as a strict structural blueprint, not a vague tone hint. Match its exact opening device (e.g., dismantling a myth, unpacking a Hebrew/Greek word, placing the listener inside a biblical scene, asking piercing questions, or walking through numbered steps), sentence cadence, and closing style (prayer, reflection question, or faith declaration). Vary your phrasing and transitions so this episode feels distinctly different from a generic devotional template.
 * youtube_title: {format_title_guidance}
 * alt_youtube_title: A distinct A/B test variant title (55 to 72 characters, ending with ' | [Primary Scripture]') using a different psychological angle (e.g., if youtube_title is a 'Why/When' struggle question, make alt_youtube_title a bold counter-intuitive truth or breakthrough promise).
 * thumbnail_hook: A bold, high-contrast 3 to 4 word UPPERCASE hook for the YouTube thumbnail with NO trailing punctuation. It must create emotional tension, contrast, or curiosity and MUST NOT repeat the exact words of youtube_title (e.g., 'SILENCE IS NOT ABSENCE', 'STOP FIGHTING ALONE', 'THE HIDDEN TRAP', 'PEACE IN CHAOS').
@@ -2937,10 +2983,10 @@ Requirements:
 * youtube_tags: A JSON array of 10 to 14 tags chosen EXCLUSIVELY from the Approved TagLibrary Database list above that best fit the themes of this study. Copy the exact tag strings verbatim—do NOT invent new tags or include verse numbers.
 * card_subtitle: A concise 1-2 sentence takeaway or anchor verse, under 28 words.
 * slides: A JSON array of {slide_count_guidance}. Each slide object must contain:
-  * "kicker": short uppercase label (2 to 4 words, e.g. "TODAY'S FOCUS", "SCRIPTURE ANCHOR", "CORE TRUTH", "DAILY WALK", "CLOSING PRAYER")
-  * "heading": clear, bold slide title (3 to 8 words). On Slide 1, write a compelling, tension-led hook heading that matches the emotional promise of youtube_title rather than a dry academic title.
+  * "kicker": short uppercase label (2 to 4 words) tailored specifically to the Creative Brief / Slide Breakdown (e.g. "THE COMMON TRAP", "THE ORIGINAL WORD", "THE SCENE", "STEP 1", "CARRY THIS QUESTION", "BE STILL"). Avoid reusing generic labels like "TODAY'S FOCUS" or "DAILY WALK" unless no style is provided.
+  * "heading": clear, bold slide title (3 to 8 words). On Slide 1, write a compelling, style-matched hook heading that matches the emotional promise of youtube_title rather than a dry academic title.
   * "body": concise 1-2 sentence on-screen takeaway or anchor verse (under 26 words, plain text)
-  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1 on a full Devotional, write a tight, gripping 2-sentence hook (~22-28 words, roughly 8-11 seconds spoken) that immediately names the tension—no generic channel greetings.
+  * "narration": natural spoken prose for that slide (no stage directions, bullets, or Markdown). For Slide 1 on a full Devotional, write a tight, gripping 2-sentence hook (~22-28 words, roughly 8-11 seconds spoken) in the exact voice of the Creative Brief—no generic channel greetings.
 {short_related_cta_line}{devotional_outro_bridge_line}* Also set top-level "narration" to the exact concatenation of each slide's "narration" separated by a blank line (\\n\\n).
 * social_post: A thought-provoking, engaging post (110 to 160 words) grounded strictly in the Detailed notes below. Open with a compelling hook that challenges conventional thinking or highlights a deep biblical contrast, use short mobile-friendly paragraphs (1-2 sentences each), end with a reflective question to spark meaningful comments and discussion, and include 3-4 relevant hashtags at the bottom (no HTML tags, no URL placeholder needed).
 * Preserve the study's theological meaning and Scripture references. Do not invent quotations
@@ -2964,19 +3010,19 @@ Return only valid JSON:
   "social_post": "Thought-provoking post based on Detailed notes ending with a reflective question and hashtags",
   "slides": [
     {{
-      "kicker": "TODAY'S FOCUS",
-      "heading": "Slide 1 Tension-Led Hook Heading",
+      "kicker": "STYLE-MATCHED KICKER 1",
+      "heading": "Slide 1 Style-Matched Hook Heading",
       "body": "Concise 1-2 sentence takeaway or anchor verse.",
-      "narration": "Tight 2-sentence immediate hook into the tension."
+      "narration": "Tight 2-sentence immediate hook in the Creative Brief style."
     }},
     {{
-      "kicker": "SCRIPTURE ANCHOR",
+      "kicker": "STYLE-MATCHED KICKER 2",
       "heading": "Slide 2 Heading",
       "body": "Anchor Scripture text or key truth.",
-      "narration": "Paragraph 2 Scripture insight."
+      "narration": "Paragraph 2 following the Creative Brief structure."
     }}
   ],
-  "narration": "Tight 2-sentence immediate hook into the tension.\\n\\nParagraph 2 Scripture insight."
+  "narration": "Tight 2-sentence immediate hook in the Creative Brief style.\\n\\nParagraph 2 following the Creative Brief structure."
 }}
 """
 
@@ -3057,10 +3103,15 @@ Return only valid JSON:
 
     # Synthesize voiceover & capture WordBoundary timings
     selected_voice = voice_choice or "en-PH-JamesNeural"
-    print(f"Selected Voice Style -> voice='{selected_voice}'")
+    print(f"Selected Voice Style -> voice='{selected_voice}', rate='{speech_rate}'")
     voice_path = f"voiceover_r{target_row}.mp3"
     word_timings, cleaned_narration_text = asyncio.run(
-        synthesize_voiceover(narration, voice_path, voice_name=selected_voice)
+        synthesize_voiceover(
+            narration,
+            voice_path,
+            voice_name=selected_voice,
+            speech_rate=speech_rate,
+        )
     )
 
     # Generate Primary + Variant B 1280x720 YouTube thumbnails
