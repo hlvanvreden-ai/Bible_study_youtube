@@ -31,6 +31,8 @@ function onOpen() {
     .addItem("5. Schedule Approved Videos on YouTube", "manualScheduleApprovedVideos")
     .addSeparator()
     .addItem("Fill Missing Ready Dates & Templates (SAST)", "fillMissingReadyDates")
+    .addItem("Setup / Populate 'CreativeBriefs' Tab", "setupCreativeBriefsSheet")
+    .addItem("Reset Creative Brief Rotation to Row 2", "resetBriefCounter")
     .addItem("Reset Template Rotation to Row 2", "resetTemplateCounter")
     .addItem("Reset Background & Music Rotation Only", "resetMediaCounters")
     .addSeparator()
@@ -112,8 +114,8 @@ function assignOnePerDayDates(sheet, priorityFromRow) {
 
 /**
  * Runs the entire end-to-end pipeline in sequence:
- * 1. Fetches new studies from NotebookLM via GitHub Actions
- * 2. Promotes unstarted rows to Ready, prioritizes today's new study, spaces 1 per day, & rotates media
+ * 1. Syncs Google Drive Inbox & fetches new studies from NotebookLM via GitHub Actions
+ * 2. Promotes unstarted rows to Ready, rotates Creative Briefs & Templates, & spaces 1 per day
  * 3. Triggers metadata enrichment & Stage 1 video rendering + Review Email
  */
 function runFullPipelineOneGo() {
@@ -140,7 +142,7 @@ function runFullPipelineOneGo() {
     }
   }
 
-  // Step 2: Prepare all blank/Not Started rows with Templates (Voice rotation) + Drive Media
+  // Step 2: Prepare all blank/Not Started rows with Creative Briefs + Templates (Voice & Theme rotation)
   const lastRow = sheet.getLastRow();
   let preparedCount = 0;
   let lastMedia = null;
@@ -150,9 +152,9 @@ function runFullPipelineOneGo() {
     if (!titleVal) continue;
 
     const statusCell = sheet.getRange(r, 7);
+    const briefCell = sheet.getRange(r, 11);
+    const themeCell = sheet.getRange(r, 13);
     const voiceCell = sheet.getRange(r, 14);
-    const musicCell = sheet.getRange(r, 15);
-    const bgCell = sheet.getRange(r, 16);
     const status = String(statusCell.getValue() || "").trim();
 
     if (status === "" || status === "Not Started") {
@@ -161,7 +163,11 @@ function runFullPipelineOneGo() {
 
     if (
       String(statusCell.getValue()).trim() === "Ready" &&
-      (!voiceCell.getValue() || !musicCell.getValue() || !bgCell.getValue())
+      (
+        !String(briefCell.getValue() || "").trim() ||
+        !String(themeCell.getValue() || "").trim() ||
+        !String(voiceCell.getValue() || "").trim()
+      )
     ) {
       lastMedia = applyTemplateAndDriveMedia(sheet, r);
       preparedCount++;
@@ -255,20 +261,173 @@ function getNextRotatedDriveMedia() {
 }
 
 /**
- * Cycles through the "Templates" sheet (last used + 1, wrapping back to row 2)
- * to populate Voice Style (Col N) and any blank template presets, leaving Col O
- * and Col P blank so Python rotates fresh Drive assets via _PipelineState.
+ * Creates and populates the 'CreativeBriefs' tab with 7 distinct presentation styles
+ * if the sheet does not exist yet or currently has no preset rows.
+ */
+function setupCreativeBriefsSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let briefSheet = ss.getSheetByName("CreativeBriefs");
+
+  if (!briefSheet) {
+    briefSheet = ss.insertSheet("CreativeBriefs");
+  }
+
+  if (briefSheet.getLastRow() >= 2) {
+    safeNotify(
+      "The 'CreativeBriefs' tab already contains presentation styles (Row 2+). " +
+        "No existing rows were overwritten."
+    );
+    return;
+  }
+
+  const rows = [
+    [
+      "Style Name",
+      "Creative Brief (Copied to Sheet1 Col K)",
+      "Slide Breakdown (Copied to Sheet1 Col L)",
+      "Speech Rate",
+    ],
+    [
+      "1. The Myth-Buster",
+      "Style: Contrast & Reframe. Open by naming a common misconception or worldly reflex viewers believe. Dismantle it sharply using the anchor Scripture, contrast the old mindset vs. the Kingdom mindset, and end with one bold truth to remember. Direct, punchy sentences.",
+      "Slide 1: The Common Trap | Slide 2: What Scripture Actually Says | Slide 3: The Mindset Shift | Slide 4: One Truth to Hold",
+      "0%",
+    ],
+    [
+      "2. Deep Word Study",
+      "Style: Scholarly Unpacking. Center the entire video on 1-2 key Hebrew or Greek words (or pivotal phrases) in the study. Break down their root meaning, show how that nuance transforms the anchor verse, and apply it practically. Clear, curious, insightful tone.",
+      "Slide 1: One Word Changes Everything | Slide 2: The Original Meaning | Slide 3: The Verse Re-Read | Slide 4: Living It Today",
+      "-3%",
+    ],
+    [
+      "3. Guided Meditation",
+      "Style: Slow Contemplative Prayer. Speak in an intimate, unhurried cadence using second-person ('you') and first-person ('we'). Weave short Scripture phrases with reflective pauses, turning the study into a guided 3-minute sanctuary moment rather than a lecture.",
+      "Slide 1: Be Still | Slide 2: Hearing the Word | Slide 3: Resting in the Promise | Slide 4: Spoken Prayer",
+      "-8%",
+    ],
+    [
+      "4. The Storyteller",
+      "Style: Narrative Immersion. Open by placing the viewer inside the human moment behind the Scripture (the pressure, silence, or tension the biblical writer felt). Draw a vivid bridge from their historical reality to the viewer's week today.",
+      "Slide 1: The Scene | Slide 2: The Turning Point | Slide 3: The Eternal Principle | Slide 4: Your Moment Today",
+      "-4%",
+    ],
+    [
+      "5. The 3-Step Playbook",
+      "Style: Practical Action Guide. Treat the study as a clear, numbered spiritual strategy. Open with the exact daily struggle, then walk through 3 concrete, actionable steps drawn strictly from the study notes. Crisp, structured, and memorable.",
+      "Slide 1: The Daily Battle | Slide 2: Step 1 | Slide 3: Step 2 | Slide 4: Step 3 & Prayer",
+      "-1%",
+    ],
+    [
+      "6. Socratic Reflection",
+      "Style: Question-Led Inquiry. Open with two piercing, relatable questions that make the viewer pause. Use the Scripture to answer those questions gently but honestly, and close by leaving the viewer with one single self-examination question to carry into their day.",
+      "Slide 1: A Question for Today | Slide 2: The Honest Answer | Slide 3: Scripture's Perspective | Slide 4: Carry This Question",
+      "-5%",
+    ],
+    [
+      "7. Covenant Declaration",
+      "Style: Bold Identity & Faith. Deliver the study as an encouraging, faith-building reminder of who the believer is in Christ. Use rhythmic, declarative phrasing grounded in the study's verses, building toward a strong closing declaration.",
+      "Slide 1: Who You Are | Slide 2: The Covenant Anchor | Slide 3: Standing Firm | Slide 4: Today's Declaration",
+      "0%",
+    ],
+  ];
+
+  briefSheet.getRange(1, 1, rows.length, 4).setValues(rows);
+  briefSheet.getRange(1, 1, 1, 4).setFontWeight("bold");
+  briefSheet.setFrozenRows(1);
+  briefSheet.autoResizeColumns(1, 4);
+
+  PropertiesService.getScriptProperties().setProperty("LAST_BRIEF_ROW", "1");
+  safeNotify("Created and populated 'CreativeBriefs' with 7 presentation styles!");
+}
+
+/**
+ * Cycles independently through the 'CreativeBriefs' tab (Row 2 -> last row -> Row 2)
+ * using Script Property 'LAST_BRIEF_ROW'.
+ * Populates Sheet1 Column K (Creative Brief) and Column L (Slide Breakdown)
+ * ONLY if Column K is currently blank, preserving manual overrides.
+ */
+function applyNextCreativeBrief(sheet, targetRow) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const briefSheet = ss.getSheetByName("CreativeBriefs");
+  if (!briefSheet || briefSheet.getLastRow() < 2) return null;
+
+  const briefCell = sheet.getRange(targetRow, 11);      // Col K: Creative Brief
+  const breakdownCell = sheet.getRange(targetRow, 12);  // Col L: Slide Breakdown
+
+  // If Col K already has a brief (e.g., manual override or previously assigned), do not overwrite
+  // or attach an unrelated rotated Slide Breakdown to it.
+  if (String(briefCell.getValue() || "").trim() !== "") return null;
+
+  const lastRow = briefSheet.getLastRow();
+  const allRows = briefSheet.getRange(2, 1, lastRow - 1, 4).getValues();
+  const validBriefs = [];
+
+  for (let i = 0; i < allRows.length; i++) {
+    const r = allRows[i];
+    const styleName = String(r[0] || "").trim();
+    const briefText = String(r[1] || "").trim();
+    const breakdownText = String(r[2] || "").trim();
+    const speechRate = String(r[3] || "").trim();
+
+    if (briefText || breakdownText) {
+      validBriefs.push({
+        rowNum: i + 2,
+        styleName: styleName,
+        brief: briefText,
+        breakdown: breakdownText,
+        speechRate: speechRate,
+      });
+    }
+  }
+
+  if (validBriefs.length === 0) return null;
+
+  const props = PropertiesService.getScriptProperties();
+  const lastUsedRow = parseInt(props.getProperty("LAST_BRIEF_ROW") || "1", 10);
+  const chosen = validBriefs.find((item) => item.rowNum > lastUsedRow) || validBriefs[0];
+
+  if (chosen.brief) {
+    let finalBrief = chosen.brief;
+    // Embed optional Speech Rate tag (e.g., [Speech Rate: -8%]) for Python's edge-tts rate
+    if (chosen.speechRate && !/\[Speech Rate:/i.test(finalBrief)) {
+      finalBrief = `${finalBrief} [Speech Rate: ${chosen.speechRate}]`;
+    }
+    briefCell.setValue(finalBrief);
+  }
+
+  if (!String(breakdownCell.getValue() || "").trim() && chosen.breakdown) {
+    breakdownCell.setValue(chosen.breakdown);
+  }
+
+  props.setProperty("LAST_BRIEF_ROW", String(chosen.rowNum));
+  return chosen;
+}
+
+/**
+ * 1. Independently cycles Presentation Style (Col K & Col L) from 'CreativeBriefs'.
+ * 2. Independently cycles Visual Theme (Col M) & Voice Style (Col N) from 'Templates'
+ *    (falling back to Templates Col K only if CreativeBriefs did not populate it).
+ * 3. Leaves Col O and Col P blank so Python rotates fresh Drive assets via _PipelineState.
  */
 function applyTemplateAndDriveMedia(sheet, targetRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tplSheet = ss.getSheetByName("Templates");
   const props = PropertiesService.getScriptProperties();
 
+  // 1. Independently cycle Presentation Style from 'CreativeBriefs'
+  applyNextCreativeBrief(sheet, targetRow);
+
   const briefCell = sheet.getRange(targetRow, 11);  // Col K: Creative Brief
   const themeCell = sheet.getRange(targetRow, 13);  // Col M: Visual Theme
   const voiceCell = sheet.getRange(targetRow, 14);  // Col N: Voice Style
 
-  if (tplSheet && tplSheet.getLastRow() >= 2) {
+  const needsTemplate =
+    !String(briefCell.getValue() || "").trim() ||
+    !String(themeCell.getValue() || "").trim() ||
+    !String(voiceCell.getValue() || "").trim();
+
+  // 2. Independently cycle Visual Theme & Voice Style from 'Templates' only if needed
+  if (needsTemplate && tplSheet && tplSheet.getLastRow() >= 2) {
     const lastRow = tplSheet.getLastRow();
     const allRows = tplSheet.getRange(2, 1, lastRow - 1, 16).getValues();
     const validRows = [];
@@ -292,6 +451,7 @@ function applyTemplateAndDriveMedia(sheet, targetRow) {
       let lastUsedRow = parseInt(props.getProperty("LAST_TEMPLATE_ROW") || "1", 10);
       let chosen = validRows.find((item) => item.rowNum > lastUsedRow) || validRows[0];
 
+      // Only falls back to Templates Col K if CreativeBriefs did not populate it
       if (!String(briefCell.getValue() || "").trim() && chosen.brief) {
         briefCell.setValue(chosen.brief);
       }
@@ -436,9 +596,9 @@ function fillMissingReadyDates() {
     if (!titleVal) continue;
 
     const statusCell = sheet.getRange(r, 7);
+    const briefCell = sheet.getRange(r, 11);
+    const themeCell = sheet.getRange(r, 13);
     const voiceCell = sheet.getRange(r, 14);
-    const musicCell = sheet.getRange(r, 15);
-    const bgCell = sheet.getRange(r, 16);
     const status = String(statusCell.getValue() || "").trim();
 
     if (status === "" || status === "Not Started") {
@@ -447,7 +607,11 @@ function fillMissingReadyDates() {
 
     if (
       String(statusCell.getValue()).trim() === "Ready" &&
-      (!voiceCell.getValue() || !musicCell.getValue() || !bgCell.getValue())
+      (
+        !String(briefCell.getValue() || "").trim() ||
+        !String(themeCell.getValue() || "").trim() ||
+        !String(voiceCell.getValue() || "").trim()
+      )
     ) {
       lastMedia = applyTemplateAndDriveMedia(sheet, r);
       updatedCount++;
@@ -462,10 +626,19 @@ function fillMissingReadyDates() {
       ? `\nDrive Backgrounds found: ${lastMedia.bgCount} (Last selected: ${lastMedia.bgFileName || "NONE"})\n` +
         `Drive Soundtracks found: ${lastMedia.musicCount} (Last selected: ${lastMedia.musicFileName || "NONE"})`
       : "";
-    safeNotify(`Updated ${updatedCount} Ready row(s) and spaced Ready dates 1 per day.${mediaMsg}`);
+    safeNotify(
+      `Updated ${updatedCount} Ready row(s) with rotated Creative Briefs & Templates, and spaced Ready dates 1 per day.${mediaMsg}`
+    );
   } else {
-    safeNotify("Rebalanced Ready dates to 1 study per day (all Voice Styles and Drive media already assigned).");
+    safeNotify(
+      "Rebalanced Ready dates to 1 study per day (all Creative Briefs, Themes, and Voice Styles already assigned)."
+    );
   }
+}
+
+function resetBriefCounter() {
+  PropertiesService.getScriptProperties().setProperty("LAST_BRIEF_ROW", "1");
+  safeNotify("Creative Brief rotation reset. The next study will use Row 2 of CreativeBriefs.");
 }
 
 function resetTemplateCounter() {
