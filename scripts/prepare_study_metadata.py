@@ -26,6 +26,23 @@ MODEL_NAMES = [
     if name.strip()
 ]
 
+# Exact Visual Theme keys supported by PALETTES in scripts/generate_and_publish.py
+VALID_VISUAL_THEMES = [
+    "navy_gold",
+    "forest_cream",
+    "burgundy_warm",
+    "midnight_amber",
+    "royal_purple",
+    "olive_parchment",
+    "slate_silver",
+    "crimson_gold",
+    "teal_sand",
+    "charcoal_copper",
+    "indigo_pearl",
+    "cedar_linen",
+    "ocean_mist",
+]
+
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
@@ -52,26 +69,27 @@ def sheets_call_with_retry(fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
+def value_from_row(row, *possible_names, default=""):
+    """Case-insensitive spreadsheet field lookup."""
+    lowered = {str(key).strip().casefold(): value for key, value in row.items()}
+    for name in possible_names:
+        key = name.strip().casefold()
+        if key in lowered and lowered[key] is not None:
+            return lowered[key]
+    return default
+
+
 sheet = sheets_call_with_retry(gc.open, "Bible study list").sheet1
 
 raw_headers = sheets_call_with_retry(sheet.row_values, 1)
-headers = [h.strip().casefold() for h in raw_headers]
-records = sheets_call_with_retry(sheet.get_all_records)
+valid_headers = [str(h).strip() for h in raw_headers if str(h).strip()]
+records = sheets_call_with_retry(sheet.get_all_records, expected_headers=valid_headers)
 
 print(f"Spreadsheet: {sheet.title}")
 print(f"Total rows in sheet: {len(records)}")
 
 # Map header names to their 1-based index for precise column updates
 header_map = {str(h).strip().casefold(): idx + 1 for idx, h in enumerate(raw_headers)}
-
-# Required columns to populate during preparation
-# (Music Track & Background Image are excluded so they hold Drive File IDs from rotation)
-TARGET_COLUMNS = [
-    "Creative Brief",
-    "Slide Breakdown",
-    "Visual Theme",
-    "Voice Style",
-]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -169,25 +187,34 @@ def generate_content_with_fallback(prompt, stage_name):
     )
 
 
-def generate_metadata_for_study(title, scripture, summary, details):
-    prompt = f"""You are a senior Christian media producer preparing production metadata for a daily YouTube video.
+def generate_missing_metadata(title, scripture, summary, details, existing_brief, needs_theme, needs_breakdown):
+    themes_csv = ", ".join(f'"{t}"' for t in VALID_VISUAL_THEMES)
+    requested_fields = []
+    if needs_theme:
+        requested_fields.append(
+            f'- visual_theme: Choose EXACTLY ONE palette key from [{themes_csv}] that best matches the mood of this study.'
+        )
+    if needs_breakdown:
+        requested_fields.append(
+            '- slide_breakdown: A single pipe-separated line for 4 slides tailored strictly to the Creative Brief '
+            '(e.g., "Slide 1: The Common Trap | Slide 2: What Scripture Says | Slide 3: The Shift | Slide 4: Closing Truth").'
+        )
+
+    prompt = f"""You are a Christian media producer filling ONLY the missing render fields for a queued Bible study video.
+
 Study Title: {title}
 Scripture: {scripture}
 Summary: {summary}
 Details: {details}
+Existing Creative Brief: {existing_brief or "(None — do not invent one)"}
 
-Provide production metadata for this study to prepare it for rendering. Return ONLY valid JSON with these exact keys:
-- creative_brief: 1 paragraph production overview and core message.
-- slide_breakdown: JSON string or HTML bulleted list breaking down 4-5 slides (Slide 1: Title, Slide 2: Context, Slide 3: Core Truth, Slide 4: Application).
-- visual_theme: Cinematic visual style description (e.g., "Warm cinematic lighting, golden hour coastal nature, peaceful textures").
-- voice_style: Narration tone and pace (e.g., "Warm, reflective, measured pacing, authoritative yet comforting baritone").
+Provide ONLY valid JSON with these requested key(s):
+{chr(10).join(requested_fields)}
 
 JSON format:
 {{
-  "creative_brief": "...",
-  "slide_breakdown": "...",
-  "visual_theme": "...",
-  "voice_style": "..."
+  "visual_theme": "navy_gold",
+  "slide_breakdown": "Slide 1: ... | Slide 2: ... | Slide 3: ... | Slide 4: ..."
 }}
 """
     response = generate_content_with_fallback(prompt, f"Metadata '{title}'")
@@ -199,48 +226,75 @@ JSON format:
     return json.loads(text)
 
 
-# Iterate through rows and populate missing preparation fields
+# Populate missing Visual Theme (and Slide Breakdown ONLY when a manual Creative Brief exists)
+# Strictly scoped to 'Ready' rows; never touches Creative Brief, Voice Style, Music Track, or Background Image.
 updated_count = 0
 for idx, row in enumerate(records, start=2):  # Row 1 is header
-    title = str(row.get("title", "")).strip()
+    title = str(value_from_row(row, "Title")).strip()
     if not title:
         continue
 
-    # Check if any of the target render-preparation columns are empty
-    missing_fields = [
-        col for col in TARGET_COLUMNS
-        if not str(row.get(col, "")).strip()
-    ]
+    status = str(value_from_row(row, "Video Status")).strip().casefold()
+    if status != "ready":
+        continue
 
-    if missing_fields:
-        print(f"Preparing metadata for row {idx}: '{title}' (Missing: {missing_fields})")
-        scripture = str(row.get("scripture", ""))
-        summary = str(row.get("summary", ""))
-        details = str(row.get("details", ""))
+    video_format = str(value_from_row(row, "Video Format", default="Devotional")).strip().casefold()
+    is_short = video_format == "short"
 
-        try:
-            meta = generate_metadata_for_study(title, scripture, summary, details)
+    existing_brief = str(value_from_row(row, "Creative Brief")).strip()
+    existing_breakdown = str(value_from_row(row, "Slide Breakdown")).strip()
+    existing_theme = str(value_from_row(row, "Visual Theme")).strip().lower()
 
-            # Map generated keys to sheet columns (leaving Music Track & Background Image untouched)
-            mapping = {
-                "Creative Brief": meta.get("creative_brief", ""),
-                "Slide Breakdown": meta.get("slide_breakdown", ""),
-                "Visual Theme": meta.get("visual_theme", ""),
-                "Voice Style": meta.get("voice_style", ""),
-            }
+    needs_theme = existing_theme not in VALID_VISUAL_THEMES
+    # Only generate a Slide Breakdown if a non-Short row already has a Creative Brief but no breakdown yet
+    needs_breakdown = (not is_short) and bool(existing_brief) and (not existing_breakdown)
 
-            for col_name, val in mapping.items():
-                col_idx = header_map.get(col_name.casefold())
-                if col_idx and val:
-                    # Serialize list/dict slide breakdowns cleanly if Gemini returns structured JSON
-                    if isinstance(val, (list, dict)):
-                        val = json.dumps(val, ensure_ascii=False)
-                    sheets_call_with_retry(sheet.update_cell, idx, col_idx, val)
+    if not needs_theme and not needs_breakdown:
+        continue
 
-            updated_count += 1
-            print(f"Successfully prepared & populated row {idx}: {title}")
-            time.sleep(1)  # Gentle rate limit pause for Gemini & Sheets
-        except Exception as e:
-            print(f"ERROR generating metadata for '{title}': {e}")
+    missing_labels = []
+    if needs_theme:
+        missing_labels.append("Visual Theme")
+    if needs_breakdown:
+        missing_labels.append("Slide Breakdown")
 
-print(f"Preparation phase complete. Updated {updated_count} study/studies with render metadata.")
+    print(f"Preparing metadata for Ready row {idx}: '{title}' (Filling: {missing_labels})")
+    scripture = str(value_from_row(row, "Scripture")).strip()
+    summary = str(value_from_row(row, "Summary")).strip()
+    details = str(value_from_row(row, "Details")).strip()
+
+    try:
+        meta = generate_missing_metadata(
+            title=title,
+            scripture=scripture,
+            summary=summary,
+            details=details,
+            existing_brief=existing_brief,
+            needs_theme=needs_theme,
+            needs_breakdown=needs_breakdown,
+        )
+
+        if needs_theme:
+            chosen_theme = str(meta.get("visual_theme", "")).strip().lower()
+            if chosen_theme not in VALID_VISUAL_THEMES:
+                chosen_theme = "navy_gold"
+            theme_col = header_map.get("visual theme")
+            if theme_col:
+                sheets_call_with_retry(sheet.update_cell, idx, theme_col, chosen_theme)
+
+        if needs_breakdown:
+            chosen_breakdown = meta.get("slide_breakdown", "")
+            if isinstance(chosen_breakdown, (list, dict)):
+                chosen_breakdown = json.dumps(chosen_breakdown, ensure_ascii=False)
+            chosen_breakdown = str(chosen_breakdown).strip()
+            breakdown_col = header_map.get("slide breakdown")
+            if breakdown_col and chosen_breakdown:
+                sheets_call_with_retry(sheet.update_cell, idx, breakdown_col, chosen_breakdown)
+
+        updated_count += 1
+        print(f"Successfully updated Ready row {idx}: '{title}'")
+        time.sleep(1)  # Gentle rate limit pause for Gemini & Sheets
+    except Exception as e:
+        print(f"ERROR generating metadata for '{title}': {e}")
+
+print(f"Preparation phase complete. Updated {updated_count} Ready study/studies.")
