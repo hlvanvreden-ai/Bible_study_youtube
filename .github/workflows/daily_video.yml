@@ -2,13 +2,24 @@ name: Daily Bible Study Video Production
 
 on:
   repository_dispatch:
-    types: [fetch_notebook_studies, prepare_study_metadata, build_daily_video, send_approval_notifications]
+    types:
+      - fetch_notebook_studies
+      - prepare_study_metadata
+      - build_daily_video
+      - send_approval_notifications
   workflow_dispatch:
     inputs:
       action_mode:
-        description: "Mode: fetch_and_build | fetch_only | build_only | prepare_only"
+        description: "Select pipeline execution mode"
         required: false
         default: "fetch_and_build"
+        type: choice
+        options:
+          - fetch_and_build
+          - build_only
+          - fetch_only
+          - prepare_only
+          - send_approval_notifications
 
 concurrency:
   group: bible-study-video-pipeline
@@ -17,7 +28,7 @@ concurrency:
 jobs:
   run_pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -29,14 +40,14 @@ jobs:
       - name: Install system and Python dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
           python -m pip install --upgrade pip
           python -m pip install "numpy<2" google-genai gspread google-auth google-api-python-client edge-tts "moviepy==1.0.3" Pillow notebooklm-py
 
       - name: Configure NotebookLM authentication
         if: >-
           (github.event_name == 'repository_dispatch' && github.event.action == 'fetch_notebook_studies') ||
-          (github.event_name == 'workflow_dispatch' && github.event.inputs.action_mode != 'build_only')
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.action_mode == 'fetch_and_build' || github.event.inputs.action_mode == 'fetch_only'))
         env:
           NOTEBOOKLM_STORAGE_JSON: ${{ secrets.NOTEBOOKLM_STORAGE_JSON }}
         run: |
@@ -53,26 +64,27 @@ jobs:
       - name: Step 1 - Fetch missing studies from NotebookLM
         if: >-
           (github.event_name == 'repository_dispatch' && github.event.action == 'fetch_notebook_studies') ||
-          (github.event_name == 'workflow_dispatch' && github.event.inputs.action_mode != 'build_only')
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.action_mode == 'fetch_and_build' || github.event.inputs.action_mode == 'fetch_only'))
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          NOTEBOOKLM_STORAGE_JSON: ${{ secrets.NOTEBOOKLM_STORAGE_JSON }}
           NOTEBOOK_TITLE: "Bible study"
         run: python scripts/fetch_from_notebook.py
 
       - name: Step 1b - Prepare render metadata (Creative Brief & Slides)
         if: >-
           (github.event_name == 'repository_dispatch' && github.event.action == 'prepare_study_metadata') ||
-          (github.event_name == 'workflow_dispatch' && github.event.inputs.action_mode != 'build_only')
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.action_mode == 'fetch_and_build' || github.event.inputs.action_mode == 'prepare_only'))
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
         run: python scripts/prepare_study_metadata.py
 
-      - name: Step 2 - Render video, schedule approved video, or send approval notifications
+      - name: Step 2 - Render video (Short / Devotional / Teaching), publish approved, or send notifications
         if: >-
           (github.event_name == 'repository_dispatch' && (github.event.action == 'build_daily_video' || github.event.action == 'send_approval_notifications')) ||
-          (github.event_name == 'workflow_dispatch' && github.event.inputs.action_mode != 'fetch_only')
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.action_mode == 'fetch_and_build' || github.event.inputs.action_mode == 'build_only' || github.event.inputs.action_mode == 'send_approval_notifications'))
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
@@ -81,5 +93,6 @@ jobs:
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          YOUTUBE_PLAYLIST_MAP_JSON: ${{ secrets.YOUTUBE_PLAYLIST_MAP_JSON }}
           DISPATCH_ACTION: ${{ github.event_name == 'repository_dispatch' && github.event.action || github.event.inputs.action_mode }}
         run: python scripts/generate_and_publish.py
