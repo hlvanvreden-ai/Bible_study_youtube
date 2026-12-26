@@ -97,12 +97,7 @@ def value_from_row(row, *possible_names, default=""):
 
 # --- TAG LIBRARY ---
 def load_tag_library():
-    """
-    Load the approved discovery tag database from the 'TagLibrary' worksheet
-    (Column A: Tag, Column B: Theme / Category), falling back to DEFAULT_TAG_LIBRARY
-    if the sheet tab does not exist or has no rows yet.
-    Returns a list of (canonical_tag, theme_str) tuples.
-    """
+    """Load the approved discovery tag database from 'TagLibrary' (with built-in fallback)."""
     global _TAG_LIBRARY_CACHE
     if _TAG_LIBRARY_CACHE is not None:
         return _TAG_LIBRARY_CACHE
@@ -141,11 +136,7 @@ def load_tag_library():
 
 
 def select_tags_from_library(raw_selected_tags, study_text, max_tags=14, max_total_chars=460):
-    """
-    Match Gemini's selected tags strictly against the 'TagLibrary' database (preserving
-    exact canonical spelling), fill any remaining slots by keyword relevance against
-    the study text, and enforce YouTube's 500-character combined tag limit.
-    """
+    """Match Gemini's selected tags strictly against 'TagLibrary' and enforce YouTube limits."""
     library = load_tag_library()
     canonical_by_fold = {tag.casefold(): tag for tag, _ in library}
 
@@ -242,11 +233,7 @@ def write_state_index(state_ws, key_name, new_value):
 
 
 def get_next_rotated_drive_asset(folder_name, state_key, asset_kind="image"):
-    """
-    Find all matching media files currently in `folder_name`, read `state_key` from
-    `_PipelineState`, increment by 1, wrap back to 1 if > total count, persist the
-    updated index, and return `(file_id, file_name)`.
-    """
+    """Rotate dynamically through matching Drive assets using _PipelineState."""
     if not folder_name:
         return None, None
     try:
@@ -308,13 +295,7 @@ def download_drive_asset(
     state_key="",
     asset_kind="image",
 ):
-    """
-    Download a Drive asset:
-    - If `file_ref` is 'none', return ('', '').
-    - If `fallback_folder_name` + `state_key` are provided and `file_ref` is blank, 'auto',
-      or a text description, rotate dynamically using `LAST_BG_INDEX` / `LAST_MUSIC_INDEX`.
-    - Otherwise, if `file_ref` is a specific Drive URL, File ID, or exact filename, download that file.
-    """
+    """Download a single Drive asset (explicit ref or rotated from folder)."""
     value = str(file_ref or "").strip()
     if value.casefold() == "none":
         return "", ""
@@ -378,3 +359,47 @@ def download_drive_asset(
     except Exception as exc:
         print(f"WARNING: Could not download Drive asset '{value}': {exc}")
         return "", ""
+
+
+def download_multiple_drive_assets(
+    file_ref,
+    out_prefix,
+    count=1,
+    fallback_folder_name="",
+    state_key="",
+    asset_kind="image",
+):
+    """
+    Download `count` distinct Drive assets (e.g., 4 rotating background images for
+    Teaching videos). Honors an explicit `file_ref` as asset #1, then rotates the
+    remaining assets from `fallback_folder_name`. Returns `(local_paths, file_ids)`.
+    """
+    target_count = max(1, int(count))
+    if str(file_ref or "").strip().casefold() == "none":
+        return [], []
+
+    paths = []
+    file_ids = []
+    seen_ids = set()
+
+    for idx in range(target_count):
+        ref_for_slot = file_ref if idx == 0 else "auto"
+        slot_prefix = out_prefix if target_count == 1 else f"{out_prefix}_{idx + 1}"
+        local_path, fid = download_drive_asset(
+            ref_for_slot,
+            slot_prefix,
+            fallback_folder_name=fallback_folder_name,
+            state_key=state_key,
+            asset_kind=asset_kind,
+        )
+        if not local_path:
+            break
+        if fid and fid in seen_ids:
+            # Folder had fewer than target_count files and wrapped around.
+            break
+        if fid:
+            seen_ids.add(fid)
+        paths.append(local_path)
+        file_ids.append(fid)
+
+    return paths, file_ids
