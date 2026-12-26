@@ -1,6 +1,5 @@
 import asyncio
 import re
-import sys
 from datetime import datetime
 
 import gspread
@@ -28,7 +27,9 @@ def run_approval_notifications():
         existing_playlist_status = str(sheets_drive.value_from_row(row, "Playlist Status")).strip()
         existing_alt_title = str(sheets_drive.value_from_row(row, "Alt Title")).strip()
         existing_alt_hook = str(sheets_drive.value_from_row(row, "Alt Thumbnail Hook")).strip()
-        row_is_short = str(sheets_drive.value_from_row(row, "Video Format")).strip().casefold() == "short"
+        row_is_short = config_clients.resolve_format_key(
+            sheets_drive.value_from_row(row, "Video Format")
+        ) == "short"
         row_parent_url = (
             config_clients.extract_first_youtube_url(
                 sheets_drive.value_from_row(row, "Details"),
@@ -73,7 +74,10 @@ def run_stage2_publish_approved():
         row_title = str(sheets_drive.value_from_row(row, "Title", default="Untitled Study")).strip()
         row_category = str(sheets_drive.value_from_row(row, "Category")).strip()
         row_scripture = str(sheets_drive.value_from_row(row, "Scripture")).strip()
-        row_is_short = str(sheets_drive.value_from_row(row, "Video Format")).strip().casefold() == "short"
+        row_fmt_key = config_clients.resolve_format_key(
+            sheets_drive.value_from_row(row, "Video Format", default="Devotional")
+        )
+        row_is_short = (row_fmt_key == "short")
         video_url = str(sheets_drive.value_from_row(row, "YouTube URL")).strip()
         video_id = config_clients.youtube_video_id(video_url)
         if not video_id:
@@ -193,7 +197,7 @@ def run_stage2_publish_approved():
 
 
 def render_and_stage_row(target_row, study):
-    """Render a single Ready row, upload as Unlisted, sync playlist/comment/Sheet1, and send review email."""
+    """Render a Ready row (Short, Devotional, or Teaching), upload Unlisted, sync metadata, and notify."""
     study_title = str(sheets_drive.value_from_row(study, "Title", default="Untitled Study")).strip()
     study_category = str(sheets_drive.value_from_row(study, "Category")).strip()
     study_scripture = str(sheets_drive.value_from_row(study, "Scripture")).strip()
@@ -201,21 +205,26 @@ def render_and_stage_row(target_row, study):
     study_details = str(sheets_drive.value_from_row(study, "Details")).strip()
     study_scheduled_sast = str(sheets_drive.value_from_row(study, "Scheduled Date")).strip()
 
-    video_format = str(sheets_drive.value_from_row(study, "Video Format", default="Devotional")).strip()
-    is_short = video_format.casefold() == "short"
+    raw_format = str(sheets_drive.value_from_row(study, "Video Format", default="Devotional")).strip()
+    format_key = config_clients.resolve_format_key(raw_format)
+    fmt_cfg = config_clients.FORMAT_CONFIG[format_key]
+    video_format = fmt_cfg["label"]
+    is_short = (format_key == "short")
+    is_teaching = (format_key == "teaching")
+
     creative_brief = str(sheets_drive.value_from_row(study, "Creative Brief")).strip()
     slide_breakdown = str(sheets_drive.value_from_row(study, "Slide Breakdown")).strip()
     visual_theme = str(sheets_drive.value_from_row(study, "Visual Theme", default="navy_gold")).strip().lower()
     voice_choice = str(sheets_drive.value_from_row(study, "Voice Style")).strip()
     music_ref = str(sheets_drive.value_from_row(study, "Music Track")).strip()
     background_ref = str(sheets_drive.value_from_row(study, "Background Image")).strip()
-    mix_level_raw = str(sheets_drive.value_from_row(study, "Mix Level", default="Balanced")).strip()
+    mix_level_raw = str(sheets_drive.value_from_row(study, "Mix Level")).strip() or fmt_cfg["default_mix"]
 
     speech_rate_col = str(sheets_drive.value_from_row(study, "Speech Rate")).strip()
     rate_match = re.search(r"\[Speech Rate:\s*([+-]?\d+%)\s*\]", creative_brief, flags=re.IGNORECASE)
     speech_rate = media_engine.normalize_edge_tts_rate(
-        speech_rate_col or (rate_match.group(1) if rate_match else "-6%"),
-        default="-6%",
+        speech_rate_col or (rate_match.group(1) if rate_match else fmt_cfg["default_speech_rate"]),
+        default=fmt_cfg["default_speech_rate"],
     )
     clean_creative_brief = re.sub(
         r"\s*\[Speech Rate:\s*[+-]?\d+%\s*\]", "", creative_brief, flags=re.IGNORECASE
@@ -223,17 +232,21 @@ def render_and_stage_row(target_row, study):
 
     print(
         f"Rendering row {target_row}: {study_title} ({video_format} | "
-        f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw or 'Balanced'} | "
-        f"Speech Rate: {speech_rate})."
+        f"Category: {study_category or 'General'} | Mix Level: {mix_level_raw} | "
+        f"Speech Rate: {speech_rate} | Backgrounds: {fmt_cfg['bg_count']})."
     )
 
-    local_background, used_bg_file_id = sheets_drive.download_drive_asset(
+    bg_paths, used_bg_ids = sheets_drive.download_multiple_drive_assets(
         background_ref,
         f"drive_background_r{target_row}",
+        count=fmt_cfg["bg_count"],
         fallback_folder_name=config_clients.BG_FOLDER_NAME,
         state_key="LAST_BG_INDEX",
         asset_kind="image",
     )
+    local_background = bg_paths[0] if bg_paths else ""
+    used_bg_file_id = used_bg_ids[0] if used_bg_ids else ""
+
     local_music, used_music_file_id = sheets_drive.download_drive_asset(
         music_ref,
         f"drive_music_r{target_row}",
@@ -256,19 +269,31 @@ def render_and_stage_row(target_row, study):
         )
     )
 
-    pkg = content_prompts.generate_study_script_package(
-        study_title=study_title,
-        study_category=study_category,
-        study_scripture=study_scripture,
-        study_summary=study_summary,
-        study_details=study_details,
-        video_format=video_format,
-        is_short=is_short,
-        clean_creative_brief=clean_creative_brief,
-        slide_breakdown=slide_breakdown,
-        parent_study_url=parent_study_url,
-        related_dev_title=related_dev_title,
-    )
+    if is_teaching:
+        pkg = content_prompts.generate_teaching_script_package(
+            study_title=study_title,
+            study_category=study_category,
+            study_scripture=study_scripture,
+            study_summary=study_summary,
+            study_details=study_details,
+            clean_creative_brief=clean_creative_brief,
+            slide_breakdown=slide_breakdown,
+            related_dev_title=related_dev_title,
+        )
+    else:
+        pkg = content_prompts.generate_study_script_package(
+            study_title=study_title,
+            study_category=study_category,
+            study_scripture=study_scripture,
+            study_summary=study_summary,
+            study_details=study_details,
+            video_format=video_format,
+            is_short=is_short,
+            clean_creative_brief=clean_creative_brief,
+            slide_breakdown=slide_breakdown,
+            parent_study_url=parent_study_url,
+            related_dev_title=related_dev_title,
+        )
 
     youtube_title = pkg["youtube_title"]
     alt_youtube_title = pkg["alt_youtube_title"]
@@ -282,15 +307,6 @@ def render_and_stage_row(target_row, study):
 
     selected_voice = voice_choice or "en-PH-JamesNeural"
     print(f"Selected Voice Style -> voice='{selected_voice}', rate='{speech_rate}'")
-    voice_path = f"voiceover_r{target_row}.mp3"
-    word_timings, cleaned_narration_text = asyncio.run(
-        media_engine.synthesize_voiceover(
-            narration,
-            voice_path,
-            voice_name=selected_voice,
-            speech_rate=speech_rate,
-        )
-    )
 
     theme_colors = config_clients.PALETTES.get(visual_theme, config_clients.PALETTES["navy_gold"])
     thumbnail_path = f"youtube_thumbnail_r{target_row}.jpg"
@@ -311,22 +327,49 @@ def render_and_stage_row(target_row, study):
     )
 
     video_path = f"bible_study_video_r{target_row}.mp4"
-    _, slide_durations, crossfade_sec = media_engine.render_video_file(
-        target_row=target_row,
-        video_path=video_path,
-        voice_path=voice_path,
-        local_music=local_music,
-        local_background=local_background,
-        mix_level_raw=mix_level_raw,
-        slides_data=slides_data,
-        word_timings=word_timings,
-        cleaned_narration_text=cleaned_narration_text,
-        study_title=study_title,
-        study_scripture=study_scripture,
-        card_subtitle=card_subtitle,
-        theme_colors=theme_colors,
-        is_short=is_short,
-    )
+    if is_teaching:
+        _, slide_durations, crossfade_sec = media_engine.render_teaching_video_memory_safe(
+            target_row=target_row,
+            video_path=video_path,
+            slides_data=slides_data,
+            selected_voice=selected_voice,
+            speech_rate=speech_rate,
+            local_music=local_music,
+            background_paths=bg_paths,
+            mix_level_raw=mix_level_raw,
+            study_title=study_title,
+            study_scripture=study_scripture,
+            card_subtitle=card_subtitle,
+            theme_colors=theme_colors,
+            duck_ratio=fmt_cfg["duck_ratio"],
+        )
+    else:
+        voice_path = f"voiceover_r{target_row}.mp3"
+        word_timings, cleaned_narration_text = asyncio.run(
+            media_engine.synthesize_voiceover(
+                narration,
+                voice_path,
+                voice_name=selected_voice,
+                speech_rate=speech_rate,
+            )
+        )
+        _, slide_durations, crossfade_sec = media_engine.render_video_file(
+            target_row=target_row,
+            video_path=video_path,
+            voice_path=voice_path,
+            local_music=local_music,
+            local_background=local_background,
+            mix_level_raw=mix_level_raw,
+            slides_data=slides_data,
+            word_timings=word_timings,
+            cleaned_narration_text=cleaned_narration_text,
+            study_title=study_title,
+            study_scripture=study_scripture,
+            card_subtitle=card_subtitle,
+            theme_colors=theme_colors,
+            is_short=is_short,
+            duck_ratio=fmt_cfg["duck_ratio"],
+        )
 
     continue_study_line = ""
     if related_dev_url:
@@ -365,13 +408,19 @@ def render_and_stage_row(target_row, study):
         youtube_description=youtube_description,
         final_tags=final_tags,
         is_short=is_short,
-        category_id="22",
+        category_id=fmt_cfg["category_id"],
     )
 
     youtube_url = f"https://www.youtube.com/watch?v={video_id}"
     study["YouTube URL"] = youtube_url
     study["Video Status"] = "Pending Review"
+
     playlist_status = youtube_ops.assign_video_to_category_playlist(video_id, study_category)
+    extra_playlist = fmt_cfg.get("extra_playlist", "").strip()
+    if extra_playlist and extra_playlist.casefold() != study_category.casefold():
+        extra_pl_status = youtube_ops.assign_video_to_category_playlist(video_id, extra_playlist)
+        if extra_pl_status.casefold().startswith("added:"):
+            playlist_status = f"{playlist_status} + {extra_playlist}"
 
     if is_short and parent_study_url and parent_study_url != youtube_url:
         final_social_post = (
@@ -445,7 +494,7 @@ def render_and_stage_row(target_row, study):
     if used_bg_file_id:
         study["Background Image"] = used_bg_file_id
 
-    print(f"Uploaded video as Unlisted (Pending Review): {youtube_url}")
+    print(f"Uploaded {video_format} video as Unlisted (Pending Review): {youtube_url}")
     print(f"Row {target_row} updated -> Comment: '{comment_status}' | Playlist: '{playlist_status}'.")
 
     try:
@@ -467,7 +516,7 @@ def render_and_stage_row(target_row, study):
         print(f"WARNING: Video uploaded, but review email failed: {exc}")
 
     print(f"Completed successfully for spreadsheet row {target_row}.")
-    return youtube_url, is_short
+    return youtube_url, format_key
 
 
 def main():
@@ -493,9 +542,9 @@ def main():
     ready_rows.sort(key=lambda item: item[0])
     _, target_row, study = ready_rows[0]
 
-    parent_youtube_url, rendered_is_short = render_and_stage_row(target_row, study)
+    parent_youtube_url, rendered_format_key = render_and_stage_row(target_row, study)
 
-    if not rendered_is_short:
+    if config_clients.FORMAT_CONFIG[rendered_format_key]["spinoff_shorts"] > 0:
         try:
             parent_sched = str(sheets_drive.value_from_row(study, "Scheduled Date")).strip()
             child_shorts = content_prompts.create_shorts_spinoff_micro_seed(
@@ -512,7 +561,7 @@ def main():
                 render_and_stage_row(child_row_num, child_study)
         except Exception as child_exc:
             print(
-                f"WARNING: Devotional Row {target_row} succeeded, but immediate Micro-Seed Shorts "
+                f"WARNING: {rendered_format_key.title()} Row {target_row} succeeded, but immediate Micro-Seed Shorts "
                 f"generation/render encountered an error: {child_exc}"
             )
 
