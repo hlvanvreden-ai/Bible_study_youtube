@@ -34,9 +34,6 @@ DISPATCH_ACTION = os.environ.get("DISPATCH_ACTION", "").strip()
 BG_FOLDER_NAME = os.environ.get("BG_FOLDER_NAME", "Bible Study Backgrounds").strip()
 MUSIC_FOLDER_NAME = os.environ.get("MUSIC_FOLDER_NAME", "Bible Study Soundtracks").strip()
 
-# Optional explicit mapping of Sheet Category (Column C) -> YouTube Playlist ID.
-# Can be populated here or via GitHub Secret YOUTUBE_PLAYLIST_MAP_JSON='{"Word Studies": "PL..."}'.
-# Any category not listed here is automatically matched or created as a Public playlist on your channel.
 CATEGORY_PLAYLIST_IDS = {
     # "word studies": "PLxxxxxxxxxxxxxxxx",
     # "theology & covenant": "PLxxxxxxxxxxxxxxxx",
@@ -64,6 +61,60 @@ MODEL_NAMES = [
 ]
 if not MODEL_NAMES:
     raise RuntimeError("GEMINI_MODEL_FALLBACKS contains no model names.")
+
+# --- THREE-TIER VIDEO FORMAT CONFIGURATION ---
+FORMAT_CONFIG = {
+    "short": {
+        "label": "Short",
+        "size": (1080, 1920),
+        "min_slides": 2,
+        "max_slides": 2,
+        "default_speech_rate": "-2%",
+        "category_id": "22",  # People & Blogs
+        "bg_count": 1,
+        "spinoff_shorts": 0,
+        "duck_ratio": 0.45,
+        "default_mix": "Balanced",
+        "extra_playlist": "",
+    },
+    "devotional": {
+        "label": "Devotional",
+        "size": (1920, 1080),
+        "min_slides": 4,
+        "max_slides": 5,
+        "default_speech_rate": "-6%",
+        "category_id": "22",
+        "bg_count": 1,
+        "spinoff_shorts": 2,
+        "duck_ratio": 0.45,
+        "default_mix": "Balanced",
+        "extra_playlist": "",
+    },
+    "teaching": {
+        "label": "Teaching",
+        "size": (1920, 1080),
+        "min_slides": 9,
+        "max_slides": 12,
+        "default_speech_rate": "-1%",
+        "category_id": "27",  # Education
+        "bg_count": 4,
+        "spinoff_shorts": 3,
+        "duck_ratio": 0.30,
+        "default_mix": "Subtle",
+        "extra_playlist": "In-Depth Bible Teachings",
+    },
+}
+
+
+def resolve_format_key(raw_format):
+    """Map Sheet Column I ('Short', 'Devotional', 'Teaching') to a FORMAT_CONFIG key."""
+    val = str(raw_format or "").strip().casefold()
+    if "short" in val:
+        return "short"
+    if any(token in val for token in ("teach", "sermon", "lesson", "deep dive")):
+        return "teaching"
+    return "devotional"
+
 
 VOICE_FALLBACKS = {
     "en-PH-JamesNeural": "en-US-AndrewNeural",
