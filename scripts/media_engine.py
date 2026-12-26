@@ -1,6 +1,10 @@
 import asyncio
+import gc
 import os
 import re
+import shutil
+import subprocess
+import wave
 
 import edge_tts
 import numpy as np
@@ -52,10 +56,7 @@ def normalize_edge_tts_rate(raw_rate, default="-6%"):
 
 
 async def synthesize_voiceover(text, output_path, voice_name="en-PH-JamesNeural", speech_rate="-6%"):
-    """
-    Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events
-    (in seconds) so burned-in phrase captions, slide transitions, and audio ducking stay synchronized.
-    """
+    """Synthesize MP3 narration with Edge TTS and capture WordBoundary timing events."""
     cleaned = clean_narration(text)
     if not cleaned:
         raise RuntimeError("Narration was empty after text cleanup.")
@@ -97,7 +98,7 @@ async def synthesize_voiceover(text, output_path, voice_name="en-PH-JamesNeural"
     raise RuntimeError("Edge TTS failed after four attempts.")
 
 
-# --- PILLOW FONTS, SLIDES & THUMBNAILS ---
+# --- PILLOW FONTS, SLIDE LAYOUTS & THUMBNAILS ---
 def load_font(size, bold=False):
     candidates = (
         [
@@ -131,6 +132,166 @@ def wrap_to_width(draw, text, font, max_width):
     return lines or [""]
 
 
+def _draw_teaching_layout(
+    draw,
+    layout_mode,
+    slide_info,
+    target_w,
+    target_h,
+    margin_x,
+    max_text_width,
+    heading_color,
+    body_color,
+    base_color,
+    study_title,
+    study_scripture,
+    card_subtitle,
+):
+    """
+    Render Teaching-specific slide layouts cleanly inside the upper/mid safe zone
+    (y = 0.11*H .. 0.59*H) so burned-in lower-third captions at y = 0.67*H never overlap.
+    """
+    accent = heading_color
+    kicker_text = str(slide_info.get("kicker") or "BIBLE TEACHING").upper().strip()
+    heading_text = str(slide_info.get("heading") or study_title).strip()
+    body_text = str(slide_info.get("body") or card_subtitle).strip()
+
+    kicker_font = load_font(int(target_w * 0.017), bold=True)
+    title_font = load_font(int(target_w * 0.044), bold=True)
+    body_font = load_font(int(target_w * 0.027))
+
+    if layout_mode == "chapter_divider":
+        cx = target_w // 2
+        pill_bbox = draw.textbbox((0, 0), kicker_text, font=kicker_font)
+        pill_w = (pill_bbox[2] - pill_bbox[0]) + 54
+        pill_h = 48
+        pill_y = int(target_h * 0.17)
+        draw.rounded_rectangle(
+            (cx - pill_w // 2, pill_y, cx + pill_w // 2, pill_y + pill_h),
+            radius=24,
+            fill=accent,
+        )
+        draw.text((cx, pill_y + pill_h // 2), kicker_text, font=kicker_font, fill=base_color, anchor="mm")
+
+        big_title_font = load_font(int(target_w * 0.050), bold=True)
+        t_lines = wrap_to_width(draw, heading_text, big_title_font, int(target_w * 0.78))[:2]
+        y = int(target_h * 0.27)
+        for line in t_lines:
+            draw.text((cx, y), line, font=big_title_font, fill=heading_color, anchor="ma")
+            y += int(big_title_font.size * 1.25)
+
+        rule_y = y + 18
+        draw.rounded_rectangle((cx - 110, rule_y, cx + 110, rule_y + 5), radius=3, fill=accent)
+
+        b_lines = wrap_to_width(draw, body_text, body_font, int(target_w * 0.72))[:2]
+        y = rule_y + 34
+        for line in b_lines:
+            draw.text((cx, y), line, font=body_font, fill=body_color, anchor="ma")
+            y += int(body_font.size * 1.4)
+        return True
+
+    if layout_mode == "scripture_card":
+        card_top = int(target_h * 0.15)
+        card_bottom = int(target_h * 0.58)
+        card_left = margin_x
+        card_right = target_w - margin_x
+        draw.rounded_rectangle(
+            (card_left, card_top, card_right, card_bottom),
+            radius=22,
+            fill=(10, 16, 28, 195),
+            outline=accent,
+            width=2,
+        )
+        # Bold left gold bar inside the Scripture card
+        draw.rounded_rectangle(
+            (card_left + 18, card_top + 22, card_left + 28, card_bottom - 22),
+            radius=5,
+            fill=accent,
+        )
+
+        inner_x = card_left + 56
+        inner_w = (card_right - 44) - inner_x
+        draw.text((inner_x, card_top + 30), kicker_text, font=kicker_font, fill=accent)
+
+        verse_font = load_font(int(target_w * 0.032), bold=True)
+        v_lines = wrap_to_width(draw, f'"{body_text}"', verse_font, inner_w)[:4]
+        y = card_top + 82
+        for line in v_lines:
+            draw.text((inner_x, y), line, font=verse_font, fill=body_color)
+            y += int(verse_font.size * 1.38)
+
+        ref_label = f"— {heading_text or study_scripture}"
+        ref_font = load_font(int(target_w * 0.022), bold=True)
+        draw.text((inner_x, card_bottom - 62), ref_label, font=ref_font, fill=accent)
+        return True
+
+    if layout_mode == "word_study":
+        term_text = str(slide_info.get("term") or heading_text).upper().strip()
+        box_top = int(target_h * 0.14)
+        box_h = 92
+        draw.rounded_rectangle(
+            (margin_x, box_top, target_w - margin_x, box_top + box_h),
+            radius=16,
+            fill=(12, 20, 36, 210),
+            outline=accent,
+            width=3,
+        )
+        draw.text((margin_x + 28, box_top + 14), kicker_text, font=kicker_font, fill=accent)
+        term_font = load_font(int(target_w * 0.028), bold=True)
+        draw.text((margin_x + 28, box_top + 44), term_text[:54], font=term_font, fill=body_color)
+
+        y = box_top + box_h + 36
+        t_lines = wrap_to_width(draw, heading_text, title_font, max_text_width)[:2]
+        for line in t_lines:
+            draw.text((margin_x, y), line, font=title_font, fill=heading_color)
+            y += int(title_font.size * 1.22)
+
+        y += 18
+        b_lines = wrap_to_width(draw, body_text, body_font, max_text_width)[:3]
+        for line in b_lines:
+            draw.text((margin_x, y), line, font=body_font, fill=body_color)
+            y += int(body_font.size * 1.42)
+        return True
+
+    if layout_mode == "study_points":
+        bullets = [str(b).strip() for b in (slide_info.get("bullets") or []) if str(b).strip()][:3]
+        if not bullets:
+            return False
+
+        y = int(target_h * 0.13)
+        draw.rounded_rectangle((margin_x, y + 6, margin_x + 90, y + 12), radius=3, fill=accent)
+        draw.text((margin_x + 110, y - 4), kicker_text, font=kicker_font, fill=accent)
+
+        y += 42
+        sp_title_font = load_font(int(target_w * 0.040), bold=True)
+        for line in wrap_to_width(draw, heading_text, sp_title_font, max_text_width)[:2]:
+            draw.text((margin_x, y), line, font=sp_title_font, fill=heading_color)
+            y += int(sp_title_font.size * 1.22)
+
+        y += 22
+        bullet_font = load_font(int(target_w * 0.024))
+        badge_font = load_font(int(target_w * 0.019), bold=True)
+        for idx, pt in enumerate(bullets, start=1):
+            badge_r = 22
+            bx = margin_x + badge_r
+            by = y + badge_r
+            draw.ellipse((bx - badge_r, by - badge_r, bx + badge_r, by + badge_r), fill=accent)
+            draw.text((bx, by), str(idx), font=badge_font, fill=base_color, anchor="mm")
+
+            pt_x = margin_x + 64
+            pt_lines = wrap_to_width(draw, pt, bullet_font, max_text_width - 64)[:2]
+            pt_y = y + 4
+            for pl in pt_lines:
+                draw.text((pt_x, pt_y), pl, font=bullet_font, fill=body_color)
+                pt_y += int(bullet_font.size * 1.32)
+            y = max(pt_y + 14, y + 64)
+            if y > int(target_h * 0.56):
+                break
+        return True
+
+    return False
+
+
 def render_slide_layers(
     slide_info,
     slide_index,
@@ -144,12 +305,12 @@ def render_slide_layers(
     is_short_video=False,
     background_path="",
     zoom_margin_ratio=1.18,
+    footer_tag="BIBLE STUDY",
 ):
     """
     Prepare two pre-rendered layers per slide:
-    1. bg_canvas: supersampled background PIL Image with per-slide atmospheric tinting
-       for clearly visible sub-pixel Ken Burns zoom & pan.
-    2. fg_rgba: crisp static transparent RGBA overlay for the gold border, text, and slide counter.
+    1. bg_canvas: supersampled background PIL Image with per-slide atmospheric tinting.
+    2. fg_rgba: static transparent RGBA overlay for the frame, layout text, and slide counter.
     """
     bg_rgb, heading_color, body_color = theme_colors
     hi_w = int(round(target_w * zoom_margin_ratio))
@@ -157,11 +318,11 @@ def render_slide_layers(
     base_color = tuple(int(channel) for channel in bg_rgb)
 
     tint_overlays = [
-        (10, 16, 30, 118),
-        (24, 18, 10, 112),
-        (12, 22, 28, 118),
-        (20, 14, 24, 115),
-        (8, 12, 22, 128),
+        (10, 16, 30, 122),
+        (24, 18, 10, 118),
+        (12, 22, 28, 122),
+        (20, 14, 24, 120),
+        (8, 12, 22, 130),
     ]
     overlay_rgba = tint_overlays[slide_index % len(tint_overlays)]
 
@@ -193,51 +354,72 @@ def render_slide_layers(
         width=max(2, int(target_w * 0.0025)),
     )
 
-    kicker_font = load_font(int(target_w * (0.024 if is_short_video else 0.018)), bold=True)
-    title_font = load_font(int(target_w * (0.046 if is_short_video else 0.048)), bold=True)
-    subtitle_font = load_font(int(target_w * (0.034 if is_short_video else 0.031)))
+    layout_mode = str(slide_info.get("layout") or "standard").strip().lower()
+    drew_custom_layout = False
+    if not is_short_video and layout_mode != "standard":
+        drew_custom_layout = _draw_teaching_layout(
+            draw=draw,
+            layout_mode=layout_mode,
+            slide_info=slide_info,
+            target_w=target_w,
+            target_h=target_h,
+            margin_x=margin_x,
+            max_text_width=max_text_width,
+            heading_color=heading_color,
+            body_color=body_color,
+            base_color=base_color,
+            study_title=study_title,
+            study_scripture=study_scripture,
+            card_subtitle=card_subtitle,
+        )
+
+    if not drew_custom_layout:
+        kicker_font = load_font(int(target_w * (0.024 if is_short_video else 0.018)), bold=True)
+        title_font = load_font(int(target_w * (0.046 if is_short_video else 0.048)), bold=True)
+        subtitle_font = load_font(int(target_w * (0.034 if is_short_video else 0.031)))
+
+        kicker_text = str(slide_info.get("kicker") or "BIBLE STUDY").upper().strip()
+        heading_text = str(slide_info.get("heading") or study_title).strip()
+        body_text = str(slide_info.get("body") or card_subtitle).strip()
+
+        title_lines = wrap_to_width(draw, heading_text, title_font, max_text_width)[:3]
+        subtitle_lines = wrap_to_width(draw, body_text, subtitle_font, max_text_width)[:4]
+
+        title_line_height = int(title_font.size * 1.25)
+        subtitle_line_height = int(subtitle_font.size * 1.45)
+        title_block_height = title_line_height * len(title_lines)
+        subtitle_block_height = subtitle_line_height * len(subtitle_lines)
+        combined_height = title_block_height + int(target_h * 0.042) + subtitle_block_height
+
+        y = int((target_h - combined_height) / 2) - int(target_h * 0.055)
+
+        bar_height = max(6, int(target_h * 0.007))
+        bar_gap = int(target_h * 0.034)
+        bar_y = y - bar_gap - bar_height
+        draw.rounded_rectangle(
+            (margin_x, bar_y, margin_x + int(target_w * 0.10), bar_y + bar_height),
+            radius=4,
+            fill=accent,
+        )
+        draw.text(
+            (margin_x + int(target_w * 0.12), bar_y - int(kicker_font.size * 0.32)),
+            kicker_text,
+            font=kicker_font,
+            fill=accent,
+        )
+
+        for line in title_lines:
+            draw.text((margin_x, y), line, font=title_font, fill=heading_color)
+            y += title_line_height
+
+        y += int(target_h * 0.042)
+        for line in subtitle_lines:
+            draw.text((margin_x, y), line, font=subtitle_font, fill=body_color)
+            y += subtitle_line_height
+
     scripture_font = load_font(int(target_w * 0.022))
     footer_font = load_font(int(target_w * 0.018))
-
-    kicker_text = str(slide_info.get("kicker") or "BIBLE STUDY").upper().strip()
-    heading_text = str(slide_info.get("heading") or study_title).strip()
-    body_text = str(slide_info.get("body") or card_subtitle).strip()
     scripture_text = study_scripture or "A Bible Study"
-
-    title_lines = wrap_to_width(draw, heading_text, title_font, max_text_width)[:3]
-    subtitle_lines = wrap_to_width(draw, body_text, subtitle_font, max_text_width)[:4]
-
-    title_line_height = int(title_font.size * 1.25)
-    subtitle_line_height = int(subtitle_font.size * 1.45)
-    title_block_height = title_line_height * len(title_lines)
-    subtitle_block_height = subtitle_line_height * len(subtitle_lines)
-    combined_height = title_block_height + int(target_h * 0.042) + subtitle_block_height
-
-    y = int((target_h - combined_height) / 2) - int(target_h * 0.055)
-
-    bar_height = max(6, int(target_h * 0.007))
-    bar_gap = int(target_h * 0.034)
-    bar_y = y - bar_gap - bar_height
-    draw.rounded_rectangle(
-        (margin_x, bar_y, margin_x + int(target_w * 0.10), bar_y + bar_height),
-        radius=4,
-        fill=accent,
-    )
-    draw.text(
-        (margin_x + int(target_w * 0.12), bar_y - int(kicker_font.size * 0.32)),
-        kicker_text,
-        font=kicker_font,
-        fill=accent,
-    )
-
-    for line in title_lines:
-        draw.text((margin_x, y), line, font=title_font, fill=heading_color)
-        y += title_line_height
-
-    y += int(target_h * 0.042)
-    for line in subtitle_lines:
-        draw.text((margin_x, y), line, font=subtitle_font, fill=body_color)
-        y += subtitle_line_height
 
     scripture_y = int(target_h * 0.81)
     for line in wrap_to_width(draw, scripture_text, scripture_font, max_text_width)[:2]:
@@ -245,7 +427,7 @@ def render_slide_layers(
         scripture_y += int(scripture_font.size * 1.4)
 
     footer_y = int(target_h * 0.90)
-    footer_left = f"{study_title[:44].upper()}  •  BIBLE STUDY"
+    footer_left = f"{study_title[:44].upper()}  •  {footer_tag}"
     draw.text((margin_x, footer_y), footer_left, font=footer_font, fill=body_color)
 
     if total_slides > 1:
@@ -263,11 +445,7 @@ def compute_slide_durations(
     crossfade_sec=0.75,
     fast_cut_hook=False,
 ):
-    """
-    Align slide durations to spoken narration paragraphs via WordBoundary timings
-    (or proportional word counts), adding crossfade overlap so total concatenated
-    video duration matches total_video_duration.
-    """
+    """Align slide durations to spoken narration paragraphs via WordBoundary timings."""
     n = len(slides)
     if n <= 1:
         return [total_video_duration]
@@ -304,7 +482,6 @@ def compute_slide_durations(
     boundaries.append(total_video_duration)
     raw_durations = [max(boundaries[i + 1] - boundaries[i], 2.5) for i in range(n)]
 
-    # Fast-Cut Slide 1 Hook Pacing (8.0s - 11.0s on Devotionals with 3+ slides)
     if fast_cut_hook and n >= 3 and total_video_duration > 24.0:
         hook_target = min(max(raw_durations[0], 8.0), 11.0)
         if word_events:
@@ -332,8 +509,17 @@ def compute_slide_durations(
     return durations
 
 
-def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_duration, slide_index=0):
-    """Apply smooth sub-pixel Ken Burns zoom + gentle directional pan to background while keeping text locked."""
+def make_ken_burns_slide_clip(
+    bg_pil_img,
+    fg_rgba_arr,
+    out_w,
+    out_h,
+    slide_duration,
+    slide_index=0,
+    fade_in_sec=0.0,
+    fade_out_sec=0.0,
+):
+    """Apply smooth sub-pixel Ken Burns zoom + pan with optional fade transitions."""
     hi_w, hi_h = bg_pil_img.size
     max_dx = max(0.0, float(hi_w - out_w))
     max_dy = max(0.0, float(hi_h - out_h))
@@ -373,6 +559,15 @@ def make_ken_burns_slide_clip(bg_pil_img, fg_rgba_arr, out_w, out_h, slide_durat
         )
         bg_arr = np.asarray(zoomed_bg, dtype=np.float32)
         blended = bg_arr * inv_alpha + fg_rgb * fg_alpha
+
+        fade_factor = 1.0
+        if fade_in_sec > 0.0 and t < fade_in_sec:
+            fade_factor = min(fade_factor, max(0.0, t / fade_in_sec))
+        if fade_out_sec > 0.0 and t > (slide_duration - fade_out_sec):
+            fade_factor = min(fade_factor, max(0.0, (slide_duration - t) / fade_out_sec))
+        if fade_factor < 1.0:
+            blended = blended * fade_factor
+
         return np.clip(blended, 0, 255).astype(np.uint8)
 
     return VideoClip(make_frame, duration=slide_duration)
@@ -476,13 +671,7 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
     canvas = Image.alpha_composite(canvas.convert("RGBA"), vignette_img).convert("RGB")
 
     draw = ImageDraw.Draw(canvas)
-
-    draw.rounded_rectangle(
-        (24, 24, width - 24, height - 24),
-        radius=20,
-        outline=t_heading_color,
-        width=4,
-    )
+    draw.rounded_rectangle((24, 24, width - 24, height - 24), radius=20, outline=t_heading_color, width=4)
 
     badge_text = (scripture_text or "BIBLE STUDY").upper().strip()
     if len(badge_text) > 34:
@@ -494,23 +683,12 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
     badge_x = (width - badge_w) // 2
     badge_y = 78
 
-    draw.rounded_rectangle(
-        (badge_x, badge_y, badge_x + badge_w, badge_y + badge_h),
-        radius=27,
-        fill=t_heading_color,
-    )
-    draw.text(
-        (width // 2, badge_y + badge_h // 2),
-        badge_text,
-        font=badge_font,
-        fill=base_color,
-        anchor="mm",
-    )
+    draw.rounded_rectangle((badge_x, badge_y, badge_x + badge_w, badge_y + badge_h), radius=27, fill=t_heading_color)
+    draw.text((width // 2, badge_y + badge_h // 2), badge_text, font=badge_font, fill=base_color, anchor="mm")
 
     hook_font = load_font(96, bold=True)
     max_hook_width = int(width * 0.84)
     hook_lines = wrap_to_width(draw, hook_text, hook_font, max_hook_width)[:3]
-
     if len(hook_lines) >= 3:
         hook_font = load_font(78, bold=True)
         hook_lines = wrap_to_width(draw, hook_text, hook_font, max_hook_width)[:3]
@@ -526,12 +704,7 @@ def make_youtube_thumbnail(output_path, hook_text, scripture_text, background_pa
         start_y += line_height
 
     bar_w = 180
-    draw.rounded_rectangle(
-        ((width - bar_w) // 2, height - 86, (width + bar_w) // 2, height - 78),
-        radius=4,
-        fill=t_heading_color,
-    )
-
+    draw.rounded_rectangle(((width - bar_w) // 2, height - 86, (width + bar_w) // 2, height - 78), radius=4, fill=t_heading_color)
     canvas.save(output_path, format="JPEG", quality=88, optimize=True)
     print(f"Generated 1280x720 YouTube thumbnail ('{hook_text}') -> {output_path}")
 
@@ -661,7 +834,6 @@ def build_caption_clips(cues, video_w, video_h, theme_colors, is_short_video=Fal
         )
         caption_clips.append(clip)
 
-    print(f"Prepared {len(caption_clips)} burned-in lower-third caption overlays.")
     return caption_clips
 
 
@@ -689,7 +861,7 @@ def resolve_mix_level(raw_value):
 
 
 def normalize_audio_clip_rms(clip, target_dbfs=-18.0):
-    """Normalize a MoviePy AudioClip's active RMS loudness to target_dbfs (with peak safety)."""
+    """Normalize a MoviePy AudioClip's active RMS loudness to target_dbfs."""
     try:
         samples = clip.to_soundarray(fps=22050)
         if samples is None or len(samples) == 0:
@@ -808,7 +980,7 @@ def build_ducked_music_track(
     return ducked_clip
 
 
-# --- FULL MP4 ASSEMBLY ---
+# --- STANDARD MP4 ASSEMBLY (SHORT & DEVOTIONAL) ---
 def render_video_file(
     target_row,
     video_path,
@@ -824,11 +996,9 @@ def render_video_file(
     card_subtitle,
     theme_colors,
     is_short=False,
+    duck_ratio=0.45,
 ):
-    """
-    Assemble multi-slide Ken Burns video, burned-in lower-third captions, and ducked
-    background soundtrack into `video_path`. Returns `(duration, slide_durations, crossfade_sec)`.
-    """
+    """Assemble multi-slide Ken Burns video, captions & ducked music for Short / Devotional."""
     voice_clip = None
     music_clip = None
     final_audio = None
@@ -854,7 +1024,7 @@ def render_video_file(
                     base_gain=mix_gain,
                     word_events=word_timings,
                     voice_duration=voice_clip.duration,
-                    duck_ratio=0.45,
+                    duck_ratio=duck_ratio,
                     ramp_sec=0.18,
                 )
                 audio_layers.append(music_ducked)
@@ -891,6 +1061,7 @@ def render_video_file(
             theme_colors=theme_colors,
             is_short_video=is_short,
         )
+        print(f"Prepared {len(caption_overlay_clips)} burned-in lower-third caption overlays.")
 
         if caption_overlay_clips:
             video_clip = (
@@ -942,3 +1113,287 @@ def render_video_file(
         raise RuntimeError("Video render did not produce a valid MP4 file.")
 
     return duration, slide_durations, crossfade_sec
+
+
+# --- MEMORY-SAFE SLIDE-BY-SLIDE TEACHING RENDERER (FFMPEG CONCAT + DUCKING) ---
+def _get_ffmpeg_bin():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def _write_soft_chime_wav(wav_path, sample_rate=44100, duration=0.85):
+    """Synthesize a gentle, low-volume warm bell chime for Teaching chapter transitions."""
+    t = np.linspace(0.0, duration, int(sample_rate * duration), endpoint=False)
+    attack = np.minimum(1.0, t / 0.015)
+    decay = np.exp(-4.5 * t)
+    tone = (0.72 * np.sin(2.0 * np.pi * 523.25 * t) + 0.28 * np.sin(2.0 * np.pi * 783.99 * t)) * attack * decay
+    pcm = np.clip(tone * 0.055 * 32767.0, -32767, 32767).astype(np.int16)
+    stereo = np.column_stack((pcm, pcm)).ravel()
+    with wave.open(wav_path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(stereo.tobytes())
+
+
+def _mix_teaching_audio_ffmpeg(ffmpeg_bin, concat_mp4, music_path, out_mp4, total_duration, base_gain, duck_ratio):
+    """Mix normalized, sidechain-ducked background music onto the concatenated Teaching MP4 without re-encoding video."""
+    fade_out_start = max(0.0, total_duration - 1.8)
+    filter_sidechain = (
+        f"[0:a]asplit=2[v_out][v_sc];"
+        f"[1:a]atrim=0:{total_duration:.3f},asetpts=PTS-STARTPTS,"
+        f"loudnorm=I=-18:TP=-1.5:LRA=11,volume={base_gain:.4f},"
+        f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.3f}:d=1.8[m_base];"
+        f"[m_base][v_sc]sidechaincompress=threshold=0.015:ratio=6:attack=150:release=500[m_duck];"
+        f"[v_out][m_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+    )
+    cmd = [
+        ffmpeg_bin, "-y",
+        "-i", concat_mp4,
+        "-stream_loop", "-1", "-i", music_path,
+        "-filter_complex", filter_sidechain,
+        "-map", "0:v:0", "-map", "[aout]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        out_mp4,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 10_000:
+        print("Applied FFmpeg sidechain-ducked background music to Teaching video.")
+        return
+
+    print(f"WARNING: Sidechain mix failed ({res.stderr[-200:]}); falling back to steady subtle music bed.")
+    low_gain = base_gain * duck_ratio
+    filter_simple = (
+        f"[1:a]atrim=0:{total_duration:.3f},asetpts=PTS-STARTPTS,volume={low_gain:.4f},"
+        f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.3f}:d=1.8[m_low];"
+        f"[0:a][m_low]amix=inputs=2:duration=first:dropout_transition=0,volume=2.0[aout]"
+    )
+    cmd_fb = [
+        ffmpeg_bin, "-y",
+        "-i", concat_mp4,
+        "-stream_loop", "-1", "-i", music_path,
+        "-filter_complex", filter_simple,
+        "-map", "0:v:0", "-map", "[aout]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        out_mp4,
+    ]
+    res_fb = subprocess.run(cmd_fb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res_fb.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 10_000:
+        print("Applied fallback subtle background music bed to Teaching video.")
+        return
+
+    print("WARNING: Music mix failed; keeping voice-only Teaching audio.")
+    shutil.copyfile(concat_mp4, out_mp4)
+
+
+def render_teaching_video_memory_safe(
+    target_row,
+    video_path,
+    slides_data,
+    selected_voice,
+    speech_rate,
+    local_music,
+    background_paths,
+    mix_level_raw,
+    study_title,
+    study_scripture,
+    card_subtitle,
+    theme_colors,
+    duck_ratio=0.30,
+):
+    """
+    Memory-safe slide-by-slide Teaching renderer for 8-15 minute 1080p videos:
+      1. Synthesizes Edge-TTS per slide (zero caption drift, exact chapter timestamps).
+      2. Renders each slide with its dedicated layout, rotated background, captions & soft chime to disk.
+      3. Frees RAM after every slide via clip.close() + gc.collect().
+      4. Concatenates slides losslessly via FFmpeg and mixes sidechain-ducked music.
+    Returns `(total_duration, slide_durations, 0.0)`.
+    """
+    card_w, card_h = 1920, 1080
+    total_slides = len(slides_data)
+    bg_list = [p for p in (background_paths or []) if p and os.path.isfile(p)]
+    ffmpeg_bin = _get_ffmpeg_bin()
+
+    temp_files = []
+    slide_mp4s = []
+    slide_durations = []
+
+    chime_path = f"temp_chime_r{target_row}.wav"
+    _write_soft_chime_wav(chime_path)
+    temp_files.append(chime_path)
+
+    print(
+        f"Starting memory-safe Teaching render: {total_slides} slides, "
+        f"{len(bg_list)} rotating background(s), voice='{selected_voice}', rate='{speech_rate}'."
+    )
+
+    try:
+        for idx, slide_info in enumerate(slides_data):
+            slide_narr = str(slide_info.get("narration") or "").strip()
+            if not slide_narr:
+                slide_narr = f"{slide_info.get('heading') or study_title}. {slide_info.get('body') or ''}".strip()
+
+            voice_p = f"temp_voice_r{target_row}_s{idx:02d}.mp3"
+            temp_files.append(voice_p)
+            word_timings, cleaned_txt = asyncio.run(
+                synthesize_voiceover(
+                    slide_narr,
+                    voice_p,
+                    voice_name=selected_voice,
+                    speech_rate=speech_rate,
+                )
+            )
+
+            bg_path = bg_list[(idx * len(bg_list)) // total_slides] if bg_list else ""
+            layout_name = str(slide_info.get("layout") or "standard")
+            print(f"Rendering Teaching slide {idx + 1}/{total_slides} [layout={layout_name}]...")
+
+            voice_clip = None
+            chime_clip = None
+            slide_audio = None
+            kb_clip = None
+            cap_clips = []
+            comp_clip = None
+            bg_pil = None
+            fg_rgba = None
+
+            try:
+                voice_clip = AudioFileClip(voice_p)
+                pause_pad = 1.5 if idx == total_slides - 1 else 0.9
+                s_dur = max(voice_clip.duration + pause_pad, 4.0)
+
+                audio_layers = [voice_clip]
+                if idx > 0 and (layout_name == "chapter_divider" or idx % 3 == 0):
+                    chime_clip = AudioFileClip(chime_path).set_start(0.05)
+                    audio_layers.append(chime_clip)
+
+                slide_audio = CompositeAudioClip(audio_layers).set_duration(s_dur)
+
+                zoom_ratio = 1.22 if idx == 0 else 1.16
+                bg_pil, fg_rgba = render_slide_layers(
+                    slide_info=slide_info,
+                    slide_index=idx,
+                    total_slides=total_slides,
+                    target_w=card_w,
+                    target_h=card_h,
+                    study_title=study_title,
+                    study_scripture=study_scripture,
+                    card_subtitle=card_subtitle,
+                    theme_colors=theme_colors,
+                    is_short_video=False,
+                    background_path=bg_path,
+                    zoom_margin_ratio=zoom_ratio,
+                    footer_tag="BIBLE TEACHING",
+                )
+                kb_clip = make_ken_burns_slide_clip(
+                    bg_pil_img=bg_pil,
+                    fg_rgba_arr=fg_rgba,
+                    out_w=card_w,
+                    out_h=card_h,
+                    slide_duration=s_dur,
+                    slide_index=idx,
+                    fade_in_sec=(0.35 if idx > 0 else 0.0),
+                    fade_out_sec=(0.35 if idx < total_slides - 1 else 0.55),
+                )
+
+                cues = build_phrase_cues(word_timings, cleaned_txt, voice_clip.duration, is_short_video=False)
+                cap_clips = build_caption_clips(cues, card_w, card_h, theme_colors=theme_colors, is_short_video=False)
+
+                if cap_clips:
+                    comp_clip = (
+                        CompositeVideoClip([kb_clip] + cap_clips, size=(card_w, card_h))
+                        .set_duration(s_dur)
+                        .set_audio(slide_audio)
+                    )
+                else:
+                    comp_clip = kb_clip.set_audio(slide_audio)
+
+                slide_mp4 = f"temp_slide_r{target_row}_{idx:02d}.mp4"
+                comp_clip.write_videofile(
+                    slide_mp4,
+                    fps=24,
+                    codec="libx264",
+                    audio_codec="aac",
+                    audio_fps=44100,
+                    preset="fast",
+                    threads=2,
+                    ffmpeg_params=["-pix_fmt", "yuv420p", "-ac", "2"],
+                    temp_audiofile=f"temp_slide_aud_r{target_row}_{idx:02d}.m4a",
+                    remove_temp=True,
+                    logger=None,
+                )
+                slide_mp4s.append(slide_mp4)
+                temp_files.append(slide_mp4)
+                slide_durations.append(s_dur)
+                print(f"  -> Slide {idx + 1}/{total_slides} written ({s_dur:.1f}s).")
+            finally:
+                for c in cap_clips:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                for obj in (comp_clip, kb_clip, slide_audio, chime_clip, voice_clip):
+                    if obj is not None:
+                        try:
+                            obj.close()
+                        except Exception:
+                            pass
+                del bg_pil, fg_rgba
+                gc.collect()
+
+        # Concatenate slide MP4s losslessly via FFmpeg concat demuxer
+        concat_txt = f"temp_concat_r{target_row}.txt"
+        concat_mp4 = f"temp_concat_r{target_row}.mp4"
+        temp_files.extend([concat_txt, concat_mp4])
+
+        with open(concat_txt, "w", encoding="utf-8") as cf:
+            for sp in slide_mp4s:
+                abs_sp = os.path.abspath(sp).replace("'", "'\\''")
+                cf.write(f"file '{abs_sp}'\n")
+
+        concat_cmd = [
+            ffmpeg_bin, "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", concat_txt,
+            "-c", "copy",
+            concat_mp4,
+        ]
+        c_res = subprocess.run(concat_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if c_res.returncode != 0 or not os.path.isfile(concat_mp4):
+            raise RuntimeError(f"FFmpeg concat failed: {c_res.stderr[-300:]}")
+
+        total_duration = sum(slide_durations)
+        mix_gain, mix_label = resolve_mix_level(mix_level_raw)
+        if mix_gain > 0.0 and local_music and os.path.isfile(local_music):
+            _mix_teaching_audio_ffmpeg(
+                ffmpeg_bin=ffmpeg_bin,
+                concat_mp4=concat_mp4,
+                music_path=local_music,
+                out_mp4=video_path,
+                total_duration=total_duration,
+                base_gain=mix_gain,
+                duck_ratio=duck_ratio,
+            )
+        else:
+            print(f"Mix Level is '{mix_label}' (or no music); finalizing voice-only Teaching MP4.")
+            shutil.copyfile(concat_mp4, video_path)
+
+    finally:
+        for tf in temp_files:
+            try:
+                if os.path.isfile(tf):
+                    os.remove(tf)
+            except Exception:
+                pass
+        gc.collect()
+
+    if not os.path.isfile(video_path) or os.path.getsize(video_path) < 10_000:
+        raise RuntimeError("Teaching render did not produce a valid MP4 file.")
+
+    print(
+        f"Teaching MP4 complete: {video_path} ({total_duration / 60.0:.1f} min across {total_slides} slides)."
+    )
+    return total_duration, slide_durations, 0.0
